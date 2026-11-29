@@ -80,7 +80,35 @@ Quick start:
 	root.AddCommand(mcpCmd())
 	root.AddCommand(inspectCmd())
 	root.AddCommand(agentGuideCmd())
+	root.AddCommand(importSCIPCmd())
 	return root
+}
+
+func importSCIPCmd() *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "import-scip <file.scip>",
+		Short: "Import compiler-grade symbols and relationships from a SCIP index",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			db, err := openDB()
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			report, err := graph.ImportSCIP(cmd.Context(), repoPath, args[0], db)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "imported SCIP index: %d documents, %d symbols, %d relations (%d implements)\n", report.Documents, report.Symbols, report.Relations, report.Implements)
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "output JSON report")
+	return cmd
 }
 
 func Execute() error { return newRoot().Execute() }
