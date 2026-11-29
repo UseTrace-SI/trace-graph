@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -16,12 +17,12 @@ import (
 )
 
 type inspectHunk struct {
-	File      string      `json:"file"`
-	OldStart  int         `json:"old_start"`
-	OldLines  int         `json:"old_lines"`
-	NewStart  int         `json:"new_start"`
-	NewLines  int         `json:"new_lines"`
-	Symbols   []codeSymbol `json:"symbols"`
+	File     string       `json:"file"`
+	OldStart int          `json:"old_start"`
+	OldLines int          `json:"old_lines"`
+	NewStart int          `json:"new_start"`
+	NewLines int          `json:"new_lines"`
+	Symbols  []codeSymbol `json:"symbols"`
 }
 
 type inspectChangesReport struct {
@@ -53,19 +54,19 @@ type boundaryInfo struct {
 }
 
 type crossBoundaryCall struct {
-	From           string `json:"from_symbol"`
-	To             string `json:"to_symbol"`
-	FromBoundary   string `json:"from_boundary"`
-	ToBoundary     string `json:"to_boundary"`
-	File           string `json:"file"`
-	Line           int    `json:"line"`
+	From         string `json:"from_symbol"`
+	To           string `json:"to_symbol"`
+	FromBoundary string `json:"from_boundary"`
+	ToBoundary   string `json:"to_boundary"`
+	File         string `json:"file"`
+	Line         int    `json:"line"`
 }
 
 type boundariesReport struct {
-	Protocol            int                 `json:"protocol"`
-	Repo                string              `json:"repo"`
-	Boundaries          []boundaryInfo      `json:"boundaries"`
-	CrossBoundaryCalls  []crossBoundaryCall `json:"cross_boundary_calls"`
+	Protocol           int                 `json:"protocol"`
+	Repo               string              `json:"repo"`
+	Boundaries         []boundaryInfo      `json:"boundaries"`
+	CrossBoundaryCalls []crossBoundaryCall `json:"cross_boundary_calls"`
 }
 
 func inspectCmd() *cobra.Command {
@@ -183,15 +184,16 @@ func inspectChangesCmd() *cobra.Command {
 }
 
 type diffHunk struct {
-	OldFile   string
-	NewFile   string
-	OldStart  int
-	OldLines  int
-	NewStart  int
-	NewLines  int
+	OldFile  string
+	NewFile  string
+	OldStart int
+	OldLines int
+	NewStart int
+	NewLines int
 }
 
 func runGitDiff(ctx context.Context, repo string) (string, error) {
+	const maxDiffBytes = 8 << 20 // bound memory on large or hostile repositories
 	attempts := [][]string{
 		{"diff", "HEAD", "--no-color", "--no-ext-diff"},
 		{"diff", "--cached", "--no-color", "--no-ext-diff"},
@@ -200,11 +202,28 @@ func runGitDiff(ctx context.Context, repo string) (string, error) {
 	var lastErr error
 	for _, a := range attempts {
 		cmd := graph.LocalGitCommand(ctx, repo, a...)
-		out, err := cmd.Output()
-		if err == nil {
-			return string(out), nil
+		pipe, err := cmd.StdoutPipe()
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		lastErr = err
+		if err := cmd.Start(); err != nil {
+			lastErr = err
+			continue
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(pipe, maxDiffBytes+1))
+		waitErr := cmd.Wait()
+		if readErr == nil && waitErr == nil {
+			if len(raw) > maxDiffBytes {
+				return "", fmt.Errorf("diff exceeds %d bytes", maxDiffBytes)
+			}
+			return string(raw), nil
+		}
+		if readErr != nil {
+			lastErr = readErr
+		} else {
+			lastErr = waitErr
+		}
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("git diff failed")
@@ -650,4 +669,3 @@ func inspectBoundariesCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON")
 	return cmd
 }
-

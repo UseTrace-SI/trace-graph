@@ -13,27 +13,27 @@ import (
 )
 
 type vizNode struct {
-	ID         string `json:"id"`
-	Label      string `json:"label"`
-	Group      string `json:"group"`
-	File       string `json:"file,omitempty"`
-	Kind       string `json:"kind,omitempty"`
-	Line       int    `json:"line,omitempty"`
-	Signature  string `json:"signature,omitempty"`
+	ID        string `json:"id"`
+	Label     string `json:"label"`
+	Group     string `json:"group"`
+	File      string `json:"file,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Line      int    `json:"line,omitempty"`
+	Signature string `json:"signature,omitempty"`
 }
 
 type vizEdge struct {
-	Source      string `json:"source"`
-	Target      string `json:"target"`
-	Kind        string `json:"kind"`
-	Resolution  string `json:"resolution,omitempty"`
+	Source     string `json:"source"`
+	Target     string `json:"target"`
+	Kind       string `json:"kind"`
+	Resolution string `json:"resolution,omitempty"`
 }
 
 type vizData struct {
-	Repo       string    `json:"repo"`
-	IndexedAt  int64     `json:"indexed_at"`
-	Nodes      []vizNode `json:"nodes"`
-	Edges      []vizEdge `json:"edges"`
+	Repo      string    `json:"repo"`
+	IndexedAt int64     `json:"indexed_at"`
+	Nodes     []vizNode `json:"nodes"`
+	Edges     []vizEdge `json:"edges"`
 }
 
 const vizTemplate = `<!DOCTYPE html>

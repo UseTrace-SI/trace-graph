@@ -270,15 +270,15 @@ func capabilitiesCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "capabilities", Short: "Describe the compiled analyzer and its limitations as JSON", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		caps := graph.Capabilities()
 		report := map[string]any{
-			"protocol":           1,
-			"version":            Version,
-			"analyzer":           caps.Analyzer,
-			"analyzers":          []string{caps.Analyzer},
-			"analyzer_versions":  []string{"inventory-v11", "treesitter-v8"},
-			"languages":          caps.Languages,
-			"relationships":      caps.Relationships,
-			"limitations":        caps.Limitations,
-			"analysis":           caps,
+			"protocol":          1,
+			"version":           Version,
+			"analyzer":          caps.Analyzer,
+			"analyzers":         []string{caps.Analyzer},
+			"analyzer_versions": []string{"inventory-v11", "treesitter-v8"},
+			"languages":         caps.Languages,
+			"relationships":     caps.Relationships,
+			"limitations":       caps.Limitations,
+			"analysis":          caps,
 		}
 		if asJSON {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)

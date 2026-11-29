@@ -10,8 +10,8 @@ import (
 	"go/token"
 	pathpkg "path"
 	"regexp"
-	"strconv"
 	"sort"
+	"strconv"
 	"strings"
 )
 
