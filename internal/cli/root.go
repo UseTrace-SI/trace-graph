@@ -78,6 +78,8 @@ Quick start:
 	root.AddCommand(contextCmd())
 	root.AddCommand(refreshCmd())
 	root.AddCommand(mcpCmd())
+	root.AddCommand(inspectCmd())
+	root.AddCommand(agentGuideCmd())
 	return root
 }
 
