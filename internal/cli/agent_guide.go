@@ -37,7 +37,7 @@ STRICT MODE: mandatory tool-use rules
 		fmt.Fprint(cmd.OutOrStdout(), text)
 		return nil
 	}}
-	cmd.Flags().BoolVar(&strict, "strict", false, "save and print mandatory tool-use rules")
+	cmd.Flags().BoolVar(&strict, "strict", false, "include mandatory tool-use rules (use --write to save)")
 	cmd.Flags().StringVar(&outFile, "write", "", "write the agent guide to a file")
 	return cmd
 }
@@ -45,4 +45,3 @@ STRICT MODE: mandatory tool-use rules
 func writeFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0644)
 }
-
