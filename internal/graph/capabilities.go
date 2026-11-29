@@ -4,19 +4,20 @@ import "strings"
 
 type Analysis struct {
 	Analyzer      string   `json:"analyzer"`
+	Languages     []string `json:"languages"`
 	Relationships string   `json:"relationships"`
 	Limitations   []string `json:"limitations"`
 }
 
 func Capabilities() Analysis {
 	if strings.HasPrefix(analyzerVersion, "treesitter") {
-		return Analysis{Analyzer: analyzerVersion, Relationships: "observed calls with explicit source identities, targets unresolved; TypeScript/JavaScript, Python, Rust and Java imports and HTTP routes resolved to repository module files", Limitations: []string{
+		return Analysis{Analyzer: analyzerVersion, Languages: supportedLanguages(), Relationships: "observed calls with explicit source identities, targets unresolved; TypeScript/JavaScript, Python, Rust and Java imports and HTTP routes resolved to repository module files", Limitations: []string{
 			"Call targets are not type-checked; dynamic dispatch remains unresolved.",
 			"Imports and routes come from the shared lexical extractor; Tree-sitter symbols are not import or handler targets, except decorated Python route functions.",
 			"Persistent indexing follows the current checkout; explicit commit comparisons are ephemeral.",
 		}}
 	}
-	return Analysis{Analyzer: analyzerVersion, Relationships: "Go calls resolved by package-wide go/types checking of the module (variable and factory-return types, cross-file and import aliases, promoted methods), with syntax evidence where types are unknown; implements and interface dispatch edges; TypeScript/JavaScript, Python, Rust and Java imports, calls, HTTP routes and extends/implements resolved across files from explicit imports and unique declarations; other calls unresolved", Limitations: []string{
+	return Analysis{Analyzer: analyzerVersion, Languages: supportedLanguages(), Relationships: "Go calls resolved by package-wide go/types checking of the module (variable and factory-return types, cross-file and import aliases, promoted methods), with syntax evidence where types are unknown; implements and interface dispatch edges; TypeScript/JavaScript, Python, Rust and Java imports, calls, HTTP routes and extends/implements resolved across files from explicit imports and unique declarations; other calls unresolved", Limitations: []string{
 		"TypeScript/JavaScript, Python, Rust and Java use declaration-aware lexical analysis of masked source, not a type checker; other non-Go languages use lexical inventory.",
 		"Go type checking loads only module packages from source; standard-library and dependency types are unknown, so calls depending on them keep syntax evidence or stay unresolved.",
 		"Go files are matched for the host platform without cgo; other build variants, duplicate declarations and checkouts over 32 MiB of Go keep syntax evidence.",

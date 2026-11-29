@@ -74,6 +74,7 @@ Quick start:
 	root.AddCommand(defCmd())
 	root.AddCommand(cochangeCmd())
 	root.AddCommand(capabilitiesCmd())
+	root.AddCommand(vizCmd())
 	root.AddCommand(contextCmd())
 	root.AddCommand(refreshCmd())
 	root.AddCommand(mcpCmd())
@@ -263,9 +264,27 @@ func defCmd() *cobra.Command {
 }
 
 func capabilitiesCmd() *cobra.Command {
-	return &cobra.Command{Use: "capabilities", Short: "Describe the compiled analyzer and its limitations as JSON", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, args []string) {
-		_ = json.NewEncoder(cmd.OutOrStdout()).Encode(graph.Capabilities())
+	var asJSON bool
+	cmd := &cobra.Command{Use: "capabilities", Short: "Describe the compiled analyzer and its limitations as JSON", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		caps := graph.Capabilities()
+		report := map[string]any{
+			"protocol":           1,
+			"version":            Version,
+			"analyzer":           caps.Analyzer,
+			"analyzers":          []string{caps.Analyzer},
+			"analyzer_versions":  []string{"inventory-v11", "treesitter-v8"},
+			"languages":          caps.Languages,
+			"relationships":      caps.Relationships,
+			"limitations":        caps.Limitations,
+			"analysis":           caps,
+		}
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+		}
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
 	}}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON")
+	return cmd
 }
 
 // maxFilesForPairBudget returns the largest number of files whose pairwise

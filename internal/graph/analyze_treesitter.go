@@ -5,6 +5,7 @@ package graph
 import (
 	"fmt"
 	"strconv"
+	"sort"
 	"strings"
 
 	ts "github.com/tree-sitter/go-tree-sitter"
@@ -49,6 +50,29 @@ var tsLangs = func() map[string]*ts.Language {
 		".rb":   ts.NewLanguage(tsrb.Language()),
 	}
 }()
+
+var tsLanguageNames = map[string]string{
+	".go": "go", ".py": "python",
+	".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+	".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "typescript",
+	".rs": "rust", ".java": "java",
+	".c": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
+	".h": "cpp", ".hh": "cpp", ".hpp": "cpp", ".hxx": "cpp",
+	".rb": "ruby",
+}
+
+func supportedLanguages() []string {
+	set := map[string]bool{}
+	for _, lang := range tsLanguageNames {
+		set[lang] = true
+	}
+	out := make([]string, 0, len(set))
+	for lang := range set {
+		out = append(out, lang)
+	}
+	sort.Strings(out)
+	return out
+}
 
 const analyzerVersion = "treesitter-v8"
 
