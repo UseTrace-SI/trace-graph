@@ -1,0 +1,589 @@
+package graph
+
+import (
+	"context"
+	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	pathpkg "path"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/UseTrace-SI/trace-graph/internal/embed"
+	"github.com/UseTrace-SI/trace-graph/internal/ident"
+)
+
+const (
+	maxSCIPBytes     = 64 << 20 // 64 MiB
+	maxSCIPDocuments = 100000
+	maxSCIPRecords   = 500000
+	scipRoleDef      = 1
+)
+
+// SCIPReport summarizes an imported SCIP index.
+type SCIPReport struct {
+	Documents  int `json:"documents"`
+	Symbols    int `json:"symbols"`
+	Relations  int `json:"relations"`
+	Implements int `json:"implements"`
+}
+
+type scipDoc struct {
+	path        string
+	occurrences []scipOccurrence
+	symbols     []scipSymbolInfo
+}
+
+type scipOccurrence struct {
+	line   int
+	symbol string
+	roles  int32
+}
+
+type scipSymbolInfo struct {
+	symbol        string
+	relationships []scipRelationship
+}
+
+type scipRelationship struct {
+	symbol           string
+	isReference      bool
+	isImplementation bool
+}
+
+// ImportSCIP decodes a binary SCIP (Source Code Intelligence Protocol) index
+// file and upserts its compiler-resolved symbols, call/reference edges and
+// interface implementation edges into db for repo.
+func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPReport, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	root, err := canonicalRoot(repo)
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	info, err := os.Lstat(scipPath)
+	if err != nil {
+		return SCIPReport{}, fmt.Errorf("stat SCIP index: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return SCIPReport{}, fmt.Errorf("SCIP index must be a regular file: %s", scipPath)
+	}
+	if info.Size() > maxSCIPBytes {
+		return SCIPReport{}, fmt.Errorf("SCIP index exceeds 64 MiB limit")
+	}
+	f, err := os.Open(scipPath)
+	if err != nil {
+		return SCIPReport{}, fmt.Errorf("opening SCIP index: %w", err)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSCIPBytes+1))
+	f.Close()
+	if err != nil {
+		return SCIPReport{}, fmt.Errorf("reading SCIP index: %w", err)
+	}
+	if len(data) > maxSCIPBytes {
+		return SCIPReport{}, fmt.Errorf("SCIP index exceeds 64 MiB limit")
+	}
+	docs, err := parseSCIPIndex(data)
+	if err != nil {
+		return SCIPReport{}, fmt.Errorf("parsing SCIP index: %w", err)
+	}
+
+	type defEntry struct {
+		id, file, name, kind, scipSym string
+		line                          int
+	}
+	defsBySCIP := map[string]defEntry{}
+	defsByFile := map[string][]defEntry{}
+	validDocs := make([]scipDoc, 0, len(docs))
+
+	for _, d := range docs {
+		rel, ok := cleanSCIPPath(d.path)
+		if !ok {
+			continue
+		}
+		d.path = rel
+		validDocs = append(validDocs, d)
+		for _, occ := range d.occurrences {
+			if occ.roles&scipRoleDef == 0 || occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") {
+				continue
+			}
+			name, kind := parseSCIPSymbolDescriptor(occ.symbol)
+			if name == "" {
+				continue
+			}
+			line := occ.line
+			if line < 1 {
+				line = 1
+			}
+			id := scopedID(root, goSymbolID(rel, name, line))
+			entry := defEntry{id: id, file: rel, name: name, kind: kind, scipSym: occ.symbol, line: line}
+			if _, exists := defsBySCIP[occ.symbol]; !exists {
+				defsBySCIP[occ.symbol] = entry
+			}
+			defsByFile[rel] = append(defsByFile[rel], entry)
+		}
+	}
+	for rel := range defsByFile {
+		sort.Slice(defsByFile[rel], func(i, j int) bool { return defsByFile[rel][i].line < defsByFile[rel][j].line })
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		if isIndexBusy(err) {
+			return SCIPReport{}, indexBusyError(err)
+		}
+		return SCIPReport{}, err
+	}
+	defer tx.Rollback()
+
+	symStmt, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES(?,?,?,?,?,?,?,?)")
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	defer symStmt.Close()
+	embStmt, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO symbol_embeddings(symbol_id,dim,vector) VALUES(?,?,?)")
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	defer embStmt.Close()
+	relStmt, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO relations(id,repo,from_symbol,to_symbol,kind,file,line) VALUES(?,?,?,?,?,?,?)")
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	defer relStmt.Close()
+	tgtStmt, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO relation_targets(relation_id,from_id,to_id,namespace,hint,resolution) VALUES(?,?,?,?,?,?)")
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	defer tgtStmt.Close()
+
+	var report SCIPReport
+	report.Documents = len(validDocs)
+	writtenSyms := map[string]bool{}
+	for _, entry := range defsBySCIP {
+		if writtenSyms[entry.id] {
+			continue
+		}
+		writtenSyms[entry.id] = true
+		if _, err := symStmt.ExecContext(ctx, entry.id, root, entry.file, entry.name, entry.kind, entry.line, entry.scipSym, ident.Terms(entry.name)); err != nil {
+			return SCIPReport{}, err
+		}
+		vec := embed.Encode(embed.Embed(embed.SymbolText(entry.file, entry.name, entry.scipSym)))
+		if _, err := embStmt.ExecContext(ctx, entry.id, embed.Dim, vec); err != nil {
+			return SCIPReport{}, err
+		}
+		report.Symbols++
+	}
+
+	writtenRels := map[string]bool{}
+	addRel := func(fromID, fromName, toID, toName, kind, file string, line int) error {
+		if fromID == "" || toID == "" || fromID == toID {
+			return nil
+		}
+		rid := scopedID(root, "scip:"+file+":"+strconv.Itoa(line)+":"+kind+":"+fromName+"->"+toName)
+		if writtenRels[rid] {
+			return nil
+		}
+		if len(writtenRels) >= maxSCIPRecords {
+			return nil
+		}
+		writtenRels[rid] = true
+		if _, err := relStmt.ExecContext(ctx, rid, root, fromName, toName, kind, file, line); err != nil {
+			return err
+		}
+		if _, err := tgtStmt.ExecContext(ctx, rid, fromID, toID, "", toName, "scip"); err != nil {
+			return err
+		}
+		report.Relations++
+		if kind == "implements" {
+			report.Implements++
+		}
+		return nil
+	}
+
+	for _, d := range validDocs {
+		fileDefs := defsByFile[d.path]
+		for _, symInfo := range d.symbols {
+			fromDef, ok := defsBySCIP[symInfo.symbol]
+			if !ok {
+				continue
+			}
+			for _, rel := range symInfo.relationships {
+				if !rel.isImplementation {
+					continue
+				}
+				toDef, ok := defsBySCIP[rel.symbol]
+				if !ok {
+					continue
+				}
+				if err := addRel(fromDef.id, fromDef.name, toDef.id, toDef.name, "implements", fromDef.file, fromDef.line); err != nil {
+					return SCIPReport{}, err
+				}
+			}
+		}
+		for _, occ := range d.occurrences {
+			if occ.roles&scipRoleDef != 0 || occ.symbol == "" || strings.HasPrefix(occ.symbol, "local ") {
+				continue
+			}
+			target, ok := defsBySCIP[occ.symbol]
+			if !ok {
+				continue
+			}
+			// Attribute the reference to the nearest preceding definition in
+			// the same file (enclosing function/method/type).
+			var caller defEntry
+			found := false
+			for _, def := range fileDefs {
+				if def.line <= occ.line {
+					caller = def
+					found = true
+				} else {
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			if err := addRel(caller.id, caller.name, target.id, target.name, "call", d.path, occ.line); err != nil {
+				return SCIPReport{}, err
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, "INSERT INTO repo_state(repo,indexed_at) VALUES(?,?) ON CONFLICT(repo) DO UPDATE SET indexed_at=excluded.indexed_at", root, time.Now().UnixMilli()); err != nil {
+		return SCIPReport{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		if isIndexBusy(err) {
+			return SCIPReport{}, indexBusyError(err)
+		}
+		return SCIPReport{}, err
+	}
+	return report, nil
+}
+
+func cleanSCIPPath(raw string) (string, bool) {
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	clean := pathpkg.Clean(strings.ReplaceAll(raw, "\\", "/"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") {
+		return "", false
+	}
+	if excludedSource(clean) {
+		return "", false
+	}
+	return clean, true
+}
+
+// parseSCIPSymbolDescriptor extracts a human-readable symbol name and kind
+// from a SCIP symbol string (e.g. "scip-go gomod pkg v0 pkg/Auth#Verify().").
+func parseSCIPSymbolDescriptor(sym string) (name, kind string) {
+	// Skip the 4 space-separated package header fields when present.
+	parts := strings.SplitN(sym, " ", 5)
+	desc := sym
+	if len(parts) == 5 {
+		desc = parts[4]
+	}
+	desc = strings.TrimSpace(desc)
+	if desc == "" {
+		return "", ""
+	}
+	kind = "symbol"
+	switch {
+	case strings.HasSuffix(desc, "()."):
+		kind = "function"
+		desc = strings.TrimSuffix(desc, "().")
+	case strings.HasSuffix(desc, "#"):
+		kind = "type"
+		desc = strings.TrimSuffix(desc, "#")
+	case strings.HasSuffix(desc, "."):
+		kind = "var"
+		desc = strings.TrimSuffix(desc, ".")
+	case strings.HasSuffix(desc, "/"):
+		kind = "module"
+		desc = strings.TrimSuffix(desc, "/")
+	}
+	// Take the last descriptor segment after '/', '#', or '.'.
+	if idx := strings.LastIndexAny(desc, "/#."); idx >= 0 {
+		if idx < len(desc)-1 {
+			if desc[idx] == '#' && kind == "function" {
+				kind = "method"
+			}
+			desc = desc[idx+1:]
+		}
+	}
+	desc = strings.Trim(desc, "`")
+	if desc == "" {
+		return "", ""
+	}
+	return desc, kind
+}
+
+// --- Minimal pure-Go protobuf wire decoder for scip.proto ---
+
+func parseSCIPIndex(b []byte) ([]scipDoc, error) {
+	var docs []scipDoc
+	for len(b) > 0 {
+		fieldNum, wireType, n, err := consumeTag(b)
+		if err != nil {
+			return nil, err
+		}
+		b = b[n:]
+		if fieldNum == 2 && wireType == 2 { // repeated Document documents = 2
+			msg, rest, err := consumeBytes(b)
+			if err != nil {
+				return nil, err
+			}
+			b = rest
+			doc, err := parseSCIPDocument(msg)
+			if err != nil {
+				return nil, err
+			}
+			docs = append(docs, doc)
+			if len(docs) > maxSCIPDocuments {
+				return nil, fmt.Errorf("SCIP index exceeds %d documents", maxSCIPDocuments)
+			}
+			continue
+		}
+		b, err = skipWireField(b, wireType)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return docs, nil
+}
+
+func parseSCIPDocument(b []byte) (scipDoc, error) {
+	var doc scipDoc
+	for len(b) > 0 {
+		fieldNum, wireType, n, err := consumeTag(b)
+		if err != nil {
+			return doc, err
+		}
+		b = b[n:]
+		switch {
+		case fieldNum == 1 && wireType == 2: // string relative_path = 1
+			val, rest, err := consumeBytes(b)
+			if err != nil {
+				return doc, err
+			}
+			doc.path, b = string(val), rest
+		case fieldNum == 2 && wireType == 2: // repeated Occurrence occurrences = 2
+			msg, rest, err := consumeBytes(b)
+			if err != nil {
+				return doc, err
+			}
+			b = rest
+			occ, err := parseSCIPOccurrence(msg)
+			if err != nil {
+				return doc, err
+			}
+			doc.occurrences = append(doc.occurrences, occ)
+		case fieldNum == 3 && wireType == 2: // repeated SymbolInformation symbols = 3
+			msg, rest, err := consumeBytes(b)
+			if err != nil {
+				return doc, err
+			}
+			b = rest
+			sym, err := parseSCIPSymbolInfo(msg)
+			if err != nil {
+				return doc, err
+			}
+			doc.symbols = append(doc.symbols, sym)
+		default:
+			b, err = skipWireField(b, wireType)
+			if err != nil {
+				return doc, err
+			}
+		}
+	}
+	return doc, nil
+}
+
+func parseSCIPOccurrence(b []byte) (scipOccurrence, error) {
+	var occ scipOccurrence
+	haveLine := false
+	for len(b) > 0 {
+		fieldNum, wireType, n, err := consumeTag(b)
+		if err != nil {
+			return occ, err
+		}
+		b = b[n:]
+		switch {
+		case fieldNum == 1 && wireType == 2: // packed repeated int32 range = 1
+			packed, rest, err := consumeBytes(b)
+			if err != nil {
+				return occ, err
+			}
+			b = rest
+			if !haveLine && len(packed) > 0 {
+				v, _, err := consumeVarint(packed)
+				if err != nil {
+					return occ, err
+				}
+				occ.line = int(int32(v)) + 1
+				haveLine = true
+			}
+		case fieldNum == 1 && wireType == 0: // unpacked int32 range = 1
+			v, m, err := consumeVarint(b)
+			if err != nil {
+				return occ, err
+			}
+			b = b[m:]
+			if !haveLine {
+				occ.line = int(int32(v)) + 1
+				haveLine = true
+			}
+		case fieldNum == 2 && wireType == 2: // string symbol = 2
+			val, rest, err := consumeBytes(b)
+			if err != nil {
+				return occ, err
+			}
+			occ.symbol, b = string(val), rest
+		case fieldNum == 3 && wireType == 0: // int32 symbol_roles = 3
+			v, m, err := consumeVarint(b)
+			if err != nil {
+				return occ, err
+			}
+			occ.roles, b = int32(v), b[m:]
+		default:
+			b, err = skipWireField(b, wireType)
+			if err != nil {
+				return occ, err
+			}
+		}
+	}
+	return occ, nil
+}
+
+func parseSCIPSymbolInfo(b []byte) (scipSymbolInfo, error) {
+	var sym scipSymbolInfo
+	for len(b) > 0 {
+		fieldNum, wireType, n, err := consumeTag(b)
+		if err != nil {
+			return sym, err
+		}
+		b = b[n:]
+		switch {
+		case fieldNum == 1 && wireType == 2: // string symbol = 1
+			val, rest, err := consumeBytes(b)
+			if err != nil {
+				return sym, err
+			}
+			sym.symbol, b = string(val), rest
+		case fieldNum == 4 && wireType == 2: // repeated Relationship relationships = 4
+			msg, rest, err := consumeBytes(b)
+			if err != nil {
+				return sym, err
+			}
+			b = rest
+			rel, err := parseSCIPRelationship(msg)
+			if err != nil {
+				return sym, err
+			}
+			sym.relationships = append(sym.relationships, rel)
+		default:
+			b, err = skipWireField(b, wireType)
+			if err != nil {
+				return sym, err
+			}
+		}
+	}
+	return sym, nil
+}
+
+func parseSCIPRelationship(b []byte) (scipRelationship, error) {
+	var rel scipRelationship
+	for len(b) > 0 {
+		fieldNum, wireType, n, err := consumeTag(b)
+		if err != nil {
+			return rel, err
+		}
+		b = b[n:]
+		switch {
+		case fieldNum == 1 && wireType == 2: // string symbol = 1
+			val, rest, err := consumeBytes(b)
+			if err != nil {
+				return rel, err
+			}
+			rel.symbol, b = string(val), rest
+		case fieldNum == 2 && wireType == 0: // bool is_reference = 2
+			v, m, err := consumeVarint(b)
+			if err != nil {
+				return rel, err
+			}
+			rel.isReference, b = v != 0, b[m:]
+		case fieldNum == 3 && wireType == 0: // bool is_implementation = 3
+			v, m, err := consumeVarint(b)
+			if err != nil {
+				return rel, err
+			}
+			rel.isImplementation, b = v != 0, b[m:]
+		default:
+			b, err = skipWireField(b, wireType)
+			if err != nil {
+				return rel, err
+			}
+		}
+	}
+	return rel, nil
+}
+
+func consumeTag(b []byte) (fieldNum uint64, wireType uint64, n int, err error) {
+	tag, n, err := consumeVarint(b)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return tag >> 3, tag & 7, n, nil
+}
+
+func consumeVarint(b []byte) (uint64, int, error) {
+	v, n := binary.Uvarint(b)
+	if n <= 0 {
+		return 0, 0, fmt.Errorf("invalid protobuf varint")
+	}
+	return v, n, nil
+}
+
+func consumeBytes(b []byte) ([]byte, []byte, error) {
+	length, n, err := consumeVarint(b)
+	if err != nil {
+		return nil, nil, err
+	}
+	b = b[n:]
+	if length > uint64(len(b)) {
+		return nil, nil, fmt.Errorf("truncated protobuf length-delimited field")
+	}
+	return b[:length], b[length:], nil
+}
+
+func skipWireField(b []byte, wireType uint64) ([]byte, error) {
+	switch wireType {
+	case 0: // varint
+		_, n, err := consumeVarint(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[n:], nil
+	case 1: // 64-bit
+		if len(b) < 8 {
+			return nil, fmt.Errorf("truncated 64-bit protobuf field")
+		}
+		return b[8:], nil
+	case 2: // length-delimited
+		_, rest, err := consumeBytes(b)
+		return rest, err
+	case 5: // 32-bit
+		if len(b) < 4 {
+			return nil, fmt.Errorf("truncated 32-bit protobuf field")
+		}
+		return b[4:], nil
+	default:
+		return nil, fmt.Errorf("unsupported protobuf wire type %d", wireType)
+	}
+}

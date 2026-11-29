@@ -1,0 +1,116 @@
+package graph
+
+import (
+	"context"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/UseTrace-SI/trace-graph/internal/store"
+)
+
+func encodeTag(fieldNum, wireType uint64) []byte {
+	return binary.AppendUvarint(nil, (fieldNum<<3)|wireType)
+}
+
+func encodeBytesField(fieldNum uint64, payload []byte) []byte {
+	out := encodeTag(fieldNum, 2)
+	out = binary.AppendUvarint(out, uint64(len(payload)))
+	return append(out, payload...)
+}
+
+func encodeVarintField(fieldNum, val uint64) []byte {
+	out := encodeTag(fieldNum, 0)
+	return binary.AppendUvarint(out, val)
+}
+
+func encodeSCIPOccurrence(line int, sym string, roles uint64) []byte {
+	var packed []byte
+	packed = binary.AppendUvarint(packed, uint64(line)) // 0-based line
+	packed = binary.AppendUvarint(packed, 0)
+	packed = binary.AppendUvarint(packed, 10)
+	var out []byte
+	out = append(out, encodeBytesField(1, packed)...)
+	out = append(out, encodeBytesField(2, []byte(sym))...)
+	if roles != 0 {
+		out = append(out, encodeVarintField(3, roles)...)
+	}
+	return out
+}
+
+func encodeSCIPSymbolInfo(sym string, implTarget string) []byte {
+	var out []byte
+	out = append(out, encodeBytesField(1, []byte(sym))...)
+	if implTarget != "" {
+		var rel []byte
+		rel = append(rel, encodeBytesField(1, []byte(implTarget))...)
+		rel = append(rel, encodeVarintField(3, 1)...) // is_implementation = true
+		out = append(out, encodeBytesField(4, rel)...)
+	}
+	return out
+}
+
+func TestImportSCIPResolvesSymbolsCallsAndImplements(t *testing.T) {
+	repo := t.TempDir()
+	db, err := store.Open(filepath.Join(repo, "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const (
+		ifaceSym  = "scip-typescript npm app 1.0.0 src/`auth.ts`/Authenticator#"
+		implSym   = "scip-typescript npm app 1.0.0 src/`auth.ts`/TokenAuth#"
+		verifySym = "scip-typescript npm app 1.0.0 src/`auth.ts`/TokenAuth#verify()."
+		handleSym = "scip-typescript npm app 1.0.0 src/`handler.ts`/handleRequest()."
+	)
+
+	var authDoc []byte
+	authDoc = append(authDoc, encodeBytesField(1, []byte("src/auth.ts"))...)
+	authDoc = append(authDoc, encodeBytesField(2, encodeSCIPOccurrence(0, ifaceSym, scipRoleDef))...)
+	authDoc = append(authDoc, encodeBytesField(2, encodeSCIPOccurrence(4, implSym, scipRoleDef))...)
+	authDoc = append(authDoc, encodeBytesField(2, encodeSCIPOccurrence(6, verifySym, scipRoleDef))...)
+	authDoc = append(authDoc, encodeBytesField(3, encodeSCIPSymbolInfo(implSym, ifaceSym))...)
+
+	var handlerDoc []byte
+	handlerDoc = append(handlerDoc, encodeBytesField(1, []byte("src/handler.ts"))...)
+	handlerDoc = append(handlerDoc, encodeBytesField(2, encodeSCIPOccurrence(9, handleSym, scipRoleDef))...)
+	handlerDoc = append(handlerDoc, encodeBytesField(2, encodeSCIPOccurrence(12, verifySym, 0))...)
+
+	// Secret path must be ignored.
+	var secretDoc []byte
+	secretDoc = append(secretDoc, encodeBytesField(1, []byte(".env"))...)
+	secretDoc = append(secretDoc, encodeBytesField(2, encodeSCIPOccurrence(0, "scip-env . . . SECRET.", scipRoleDef))...)
+
+	var indexBytes []byte
+	indexBytes = append(indexBytes, encodeBytesField(2, authDoc)...)
+	indexBytes = append(indexBytes, encodeBytesField(2, handlerDoc)...)
+	indexBytes = append(indexBytes, encodeBytesField(2, secretDoc)...)
+
+	scipFile := filepath.Join(repo, "index.scip")
+	if err := os.WriteFile(scipFile, indexBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := ImportSCIP(context.Background(), repo, scipFile, db)
+	if err != nil {
+		t.Fatalf("ImportSCIP: %v", err)
+	}
+	if report.Documents != 2 || report.Symbols != 4 || report.Implements != 1 || report.Relations != 2 {
+		t.Fatalf("unexpected SCIP report: %+v", report)
+	}
+
+	// Verify resolved call edge from handleRequest -> verify with resolution='scip'.
+	var resolution string
+	err = db.QueryRow(`SELECT rt.resolution FROM relations r JOIN relation_targets rt ON rt.relation_id=r.id WHERE r.from_symbol='handleRequest' AND r.to_symbol='verify' AND r.kind='call'`).Scan(&resolution)
+	if err != nil || resolution != "scip" {
+		t.Fatalf("expected scip call edge, got resolution=%q err=%v", resolution, err)
+	}
+
+	// Verify implements edge from TokenAuth -> Authenticator.
+	err = db.QueryRow(`SELECT rt.resolution FROM relations r JOIN relation_targets rt ON rt.relation_id=r.id WHERE r.from_symbol='TokenAuth' AND r.to_symbol='Authenticator' AND r.kind='implements'`).Scan(&resolution)
+	if err != nil || resolution != "scip" {
+		t.Fatalf("expected scip implements edge, got resolution=%q err=%v", resolution, err)
+	}
+}
