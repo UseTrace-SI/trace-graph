@@ -114,3 +114,55 @@ func TestImportSCIPResolvesSymbolsCallsAndImplements(t *testing.T) {
 		t.Fatalf("expected scip implements edge, got resolution=%q err=%v", resolution, err)
 	}
 }
+
+func TestImportSCIPSecurityAndMalformedInputs(t *testing.T) {
+	repo := t.TempDir()
+	db, err := store.Open(filepath.Join(repo, "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// 1. Malformed/truncated protobuf must fail cleanly.
+	badFile := filepath.Join(repo, "bad.scip")
+	if err := os.WriteFile(badFile, []byte{0x12, 0x7f, 0x01, 0x02}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportSCIP(context.Background(), repo, badFile, db); err == nil {
+		t.Fatal("expected error for truncated SCIP payload")
+	}
+
+	// 2. Symlink SCIP file must be refused.
+	targetFile := filepath.Join(repo, "real.scip")
+	if err := os.WriteFile(targetFile, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	linkFile := filepath.Join(repo, "link.scip")
+	if err := os.Symlink(targetFile, linkFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportSCIP(context.Background(), repo, linkFile, db); err == nil {
+		t.Fatal("expected error for symlink SCIP file")
+	}
+
+	// 3. Path-traversal and absolute paths inside SCIP documents must be skipped.
+	var escapeDoc, absDoc []byte
+	escapeDoc = append(escapeDoc, encodeBytesField(1, []byte("../outside.ts"))...)
+	escapeDoc = append(escapeDoc, encodeBytesField(2, encodeSCIPOccurrence(0, "scip-ts npm a 1.0 outside/Leak().", scipRoleDef))...)
+	absDoc = append(absDoc, encodeBytesField(1, []byte("/etc/passwd"))...)
+	absDoc = append(absDoc, encodeBytesField(2, encodeSCIPOccurrence(0, "scip-ts npm a 1.0 etc/Passwd().", scipRoleDef))...)
+	var idx []byte
+	idx = append(idx, encodeBytesField(2, escapeDoc)...)
+	idx = append(idx, encodeBytesField(2, absDoc)...)
+	travFile := filepath.Join(repo, "traversal.scip")
+	if err := os.WriteFile(travFile, idx, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ImportSCIP(context.Background(), repo, travFile, db)
+	if err != nil {
+		t.Fatalf("unexpected error on traversal SCIP: %v", err)
+	}
+	if rep.Documents != 0 || rep.Symbols != 0 {
+		t.Fatalf("unsafe paths were not skipped: %+v", rep)
+	}
+}
