@@ -11,6 +11,7 @@ import (
 	pathpkg "path"
 	"regexp"
 	"strconv"
+	"sort"
 	"strings"
 )
 
@@ -63,6 +64,19 @@ var langExts = map[string]string{
 	".pl":     "perl",
 	".proto":  "protobuf",
 	".zig":    "zig",
+}
+
+func supportedLanguages() []string {
+	set := map[string]bool{}
+	for _, lang := range langExts {
+		set[lang] = true
+	}
+	out := make([]string, 0, len(set))
+	for lang := range set {
+		out = append(out, lang)
+	}
+	sort.Strings(out)
+	return out
 }
 
 var symbolPatterns = []*regexp.Regexp{
