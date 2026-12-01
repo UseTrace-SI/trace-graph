@@ -75,6 +75,7 @@ Quick start:
 	root.AddCommand(cochangeCmd())
 	root.AddCommand(capabilitiesCmd())
 	root.AddCommand(vizCmd())
+	root.AddCommand(reportCmd())
 	root.AddCommand(contextCmd())
 	root.AddCommand(refreshCmd())
 	root.AddCommand(mcpCmd())
