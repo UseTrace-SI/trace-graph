@@ -306,8 +306,11 @@ func renderReportHTML(r graphReport) string {
   tr:last-child td { border-bottom: none; }
   td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; background: var(--chip); padding: 2px 5px; border-radius: 4px; }
+  .bar-track { display: inline-block; width: 120px; height: 7px; border-radius: 999px; background: var(--chip); vertical-align: middle; overflow: hidden; margin-right: 8px; }
+  .bar-fill { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
   .empty { color: var(--muted); padding: 16px; font-style: italic; }
   .hidden { display: none; }
+  @media print { .search { display: none; } body { background: #fff; color: #000; } .card, .panel { break-inside: avoid; } }
 </style>
 </head>
 <body>
@@ -344,9 +347,17 @@ func renderReportHTML(r graphReport) string {
 	if len(r.Kinds) == 0 {
 		b.WriteString(`<div class="empty">No symbols indexed.</div>`)
 	} else {
-		b.WriteString(`<table><thead><tr><th>Kind</th><th class="num">Count</th></tr></thead><tbody>`)
+		maxKind := r.Kinds[0].Count
+		if maxKind <= 0 {
+			maxKind = 1
+		}
+		b.WriteString(`<table><thead><tr><th>Kind</th><th>Share</th><th class="num">Count</th></tr></thead><tbody>`)
 		for _, k := range r.Kinds {
-			fmt.Fprintf(&b, `<tr data-row><td><code>%s</code></td><td class="num">%d</td></tr>`, esc(k.Name), k.Count)
+			pct := k.Count * 100 / maxKind
+			if pct < 4 && k.Count > 0 {
+				pct = 4
+			}
+			fmt.Fprintf(&b, `<tr data-row><td><code>%s</code></td><td><span class="bar-track"><span class="bar-fill" style="width:%d%%"></span></span></td><td class="num">%d</td></tr>`, esc(k.Name), pct, k.Count)
 		}
 		b.WriteString(`</tbody></table>`)
 	}
