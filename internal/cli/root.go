@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,7 +40,7 @@ Quick start:
 	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
 	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root")
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		if cmd.Name() == "version" || cmd.Name() == "capabilities" {
+		if cmd.Name() == "version" || cmd.Name() == "capabilities" || cmd.Name() == "agent-guide" {
 			return nil
 		}
 		var err error
@@ -183,6 +184,9 @@ func printSymbols(cmd *cobra.Command, symbols []codeSymbol, limit int, asJSON bo
 // tell a complete list from a truncated one. 0 stays unbounded.
 func probeLimit(limit int) int {
 	if limit > 0 {
+		if limit == math.MaxInt {
+			return limit
+		}
 		return limit + 1
 	}
 	return 0
@@ -303,7 +307,7 @@ func capabilitiesCmd() *cobra.Command {
 			"version":           Version,
 			"analyzer":          caps.Analyzer,
 			"analyzers":         []string{caps.Analyzer},
-			"analyzer_versions": []string{"inventory-v11", "treesitter-v8"},
+			"analyzer_versions": []string{"inventory-v16", "treesitter-v10"},
 			"languages":         caps.Languages,
 			"relationships":     caps.Relationships,
 			"limitations":       caps.Limitations,

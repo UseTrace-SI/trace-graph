@@ -63,3 +63,67 @@ func TestRegressionTreeSitterCallSitesAndTypesAreNotDeclarations(t *testing.T) {
 		t.Errorf("Java invocations were not observed as calls: %d", got)
 	}
 }
+
+func TestTreeSitterCFuncBodyHashAndCalls(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cFile := filepath.Join(root, "app.c")
+	if err := os.WriteFile(cFile, []byte("int helper(void) { return 1; }\nint entry(void) { return helper(); }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	var calls int
+	if err := db.QueryRow("SELECT count(*) FROM relations WHERE repo=? AND from_symbol='entry' AND to_symbol='helper' AND kind='call'", root).Scan(&calls); err != nil || calls != 1 {
+		t.Fatalf("C function body call not extracted: calls=%d err=%v", calls, err)
+	}
+	var hash1 []byte
+	if err := db.QueryRow("SELECT sc.source_hash FROM symbol_content sc JOIN symbols s ON s.id=sc.symbol_id WHERE s.repo=? AND s.name='entry'", root).Scan(&hash1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cFile, []byte("int helper(void) { return 1; }\nint entry(void) { return helper() + 42; }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	var hash2 []byte
+	if err := db.QueryRow("SELECT sc.source_hash FROM symbol_content sc JOIN symbols s ON s.id=sc.symbol_id WHERE s.repo=? AND s.name='entry'", root).Scan(&hash2); err != nil {
+		t.Fatal(err)
+	}
+	if string(hash1) == string(hash2) {
+		t.Fatalf("C function body edit did not change content hash")
+	}
+}
+
+func TestTreeSitterTypeScriptAliasesResolveModuleImports(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	revisionTestWrite(t, root, "tsconfig.json", `{"extends":"example/tsconfig","compilerOptions":{"baseUrl":".","paths":{"@trace/*":["src/*"]}}}`)
+	revisionTestWrite(t, root, "src/catalog.ts", "export function load() {}\n")
+	revisionTestWrite(t, root, "client.ts", "import { load } from '@trace/catalog';\nexport function run() { load(); }\n")
+	db, err := store.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	var module, resolution string
+	if err := db.QueryRow(`SELECT r.to_symbol,t.resolution FROM relations r JOIN relation_targets t ON t.relation_id=r.id
+		WHERE r.repo=? AND r.file='client.ts' AND r.kind='import'`, root).Scan(&module, &resolution); err != nil ||
+		module != "src/catalog.ts" || resolution != "module" {
+		t.Fatalf("alias import resolved to %q (%s): %v", module, resolution, err)
+	}
+}

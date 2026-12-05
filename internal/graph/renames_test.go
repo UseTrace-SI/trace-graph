@@ -1,12 +1,30 @@
 package graph
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestRegressionEditedFileMovesReportAnExhaustedSourceBudget(t *testing.T) {
+	pair := RevisionPair{
+		base: revision{entries: []revisionEntry{{file: "old.go", size: 8 << 20}, {file: "second-old.go", size: 1}}},
+		head: revision{entries: []revisionEntry{{file: "new.go", size: 8 << 20}}},
+	}
+	before := RevisionStats{paths: map[string]bool{"old.go": true, "second-old.go": true}, sources: []revisionSource{
+		{file: "old.go", extension: ".go", hash: "first"}, {file: "second-old.go", extension: ".go", hash: "second"},
+	}}
+	after := RevisionStats{paths: map[string]bool{"new.go": true}, sources: []revisionSource{
+		{file: "new.go", extension: ".go", hash: "third"},
+	}}
+	report, err := pair.EditedFileRenames(context.Background(), before, after, nil)
+	if err != nil || report.Status != "budget_exceeded" || len(report.Moves) != 0 || len(report.Ambiguities) != 0 {
+		t.Fatalf("move evidence from an incomplete comparison: %+v, %v", report, err)
+	}
+}
 
 func TestRegressionExactFileRenamesRemainConservative(t *testing.T) {
 	source := func(file, extension, hash string) revisionSource {

@@ -11,6 +11,6 @@ import (
 // pass does not target; Go calls there remain observed and unresolved.
 const goTypesEnabled = false
 
-func resolveGoTypes(context.Context, *sql.Tx, string, string, []goSource, bool) (goTypeStats, error) {
+func resolveGoTypes(context.Context, *sql.Tx, string, string, []goSource, bool, goTypeOptions) (goTypeStats, error) {
 	return goTypeStats{Status: "disabled", Reason: "tree_sitter_build"}, nil
 }

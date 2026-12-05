@@ -13,6 +13,127 @@ import (
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
 )
 
+func TestCommitComparisonPairsEditedFileMovesAndRejectsAmbiguity(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	compareTestGit(t, root, "init", "-q")
+	write := func(file, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, file), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remove := func(file string) {
+		t.Helper()
+		if err := os.Remove(filepath.Join(root, file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func() string {
+		t.Helper()
+		compareTestGit(t, root, "add", "-A")
+		compareTestGit(t, root, "commit", "-qm", "fixture")
+		return compareTestGit(t, root, "rev-parse", "HEAD")
+	}
+	source := func(name string, result int) string {
+		var b strings.Builder
+		fmt.Fprintf(&b, "package test\nfunc %s() int {\n\t%sAccumulator := 0\n", name, name)
+		for i := 1; i < 10; i++ {
+			fmt.Fprintf(&b, "\t%sAccumulator += %d\n", name, i)
+		}
+		fmt.Fprintf(&b, "\treturn %sAccumulator + %d\n}\n", name, result)
+		return b.String()
+	}
+	for _, name := range []string{"Moved", "Duplicated", "Competing", "Excluded", "Language"} {
+		write(name+"-old.go", source(name, 10))
+	}
+	write("retained.go", source("Duplicated", 10))
+	write(".traceignore", "Excluded-old.go\n")
+	header := "/*\n"
+	for i := range 14 {
+		header += fmt.Sprintf("Shared license paragraph number %d with a substantial line of prose.\n", i)
+	}
+	header += "*/\n"
+	write("unrelated-old.go", header+"package test\nfunc CompletelyDifferentBefore() int {return 1}\n")
+	base := commit()
+	for _, name := range []string{"Moved", "Duplicated", "Competing", "Excluded", "Language"} {
+		remove(name + "-old.go")
+		ext := ".go"
+		if name == "Language" {
+			ext = ".js"
+		}
+		write(name+"-new"+ext, source(name, 20))
+	}
+	write("Competing-alternative.go", source("Competing", 30))
+	remove("unrelated-old.go")
+	write("unrelated-new.go", header+"package test\nfunc CompletelyDifferentAfter() int {return 2}\n")
+	head := commit()
+	write("Moved-new.go", source("DirtyOnly", 99))
+
+	run := func(flags ...string) []byte {
+		t.Helper()
+		var output bytes.Buffer
+		command := newRoot()
+		command.SetOut(&output)
+		command.SetErr(&bytes.Buffer{})
+		command.SetArgs(append([]string{"--repo", root, "compare", "--base", base, "--head", head}, flags...))
+		if err := command.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return output.Bytes()
+	}
+	var report struct {
+		Edited  graph.EditedFileRenameReport `json:"edited_file_renames"`
+		Changes []revisionChange             `json:"changes"`
+	}
+	data := run("--detect-edited-renames")
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Edited.Status != "complete" || len(report.Edited.Moves) != 1 || len(report.Edited.Ambiguities) != 2 {
+		t.Fatalf("unexpected file move results: %+v", report.Edited)
+	}
+	rename := report.Edited.Moves[0]
+	if rename.From != "Moved-old.go" || rename.To != "Moved-new.go" ||
+		rename.BeforeHash != fmt.Sprintf("%x", sha256.Sum256([]byte(source("Moved", 10)))) ||
+		rename.AfterHash != fmt.Sprintf("%x", sha256.Sum256([]byte(source("Moved", 20)))) || rename.SimilarityPercent < 70 {
+		t.Fatalf("incorrect move: %+v", rename)
+	}
+	for i, reason := range []string{"competing_candidates", "duplicate_content"} {
+		if report.Edited.Ambiguities[i].Reason != reason {
+			t.Fatalf("wrong ambiguity: %+v", report.Edited.Ambiguities)
+		}
+	}
+	count := 0
+	for _, change := range report.Changes {
+		if change.Name == "Moved" {
+			count++
+			if change.Kind != "source_changed" || change.Before[0].File != rename.From || change.After[0].File != rename.To {
+				t.Fatalf("edited move lost the paired symbol: %+v", change)
+			}
+		}
+	}
+	if count != 1 || strings.Contains(string(data), "Excluded-old.go") || strings.Contains(string(data), "DirtyOnly") {
+		t.Fatalf("incorrect committed evidence: %s", data)
+	}
+	if data := run("--detect-renames"); bytes.Contains(data, []byte(`"edited_file_renames"`)) {
+		t.Fatal("the existing exact-only report changed")
+	}
+	evidence := run("--review-evidence", "--review-file", "Moved-new.go")
+	if !bytes.Contains(evidence, []byte(`"edited_rename_status":"complete"`)) ||
+		!bytes.Contains(evidence, []byte(`"kind":"source_changed"`)) ||
+		!bytes.Contains(evidence, []byte(`"file_move":{"evidence":"edited"`)) ||
+		bytes.Contains(evidence, []byte(`"kind":"added"`)) {
+		t.Fatalf("the scoped review did not use the move: %s", evidence)
+	}
+	disabled := run("--review-evidence", "--detect-edited-renames=false", "--review-file", "Moved-new.go")
+	if bytes.Contains(disabled, []byte(`"edited_rename_status"`)) || !bytes.Contains(disabled, []byte(`"kind":"added"`)) {
+		t.Fatalf("the explicit opt-out did not disable move pairing: %s", disabled)
+	}
+}
+
 func TestCommitComparisonExactRenamesPreserveAmbiguityAndExclusions(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

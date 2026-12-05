@@ -166,3 +166,33 @@ func TestImportSCIPSecurityAndMalformedInputs(t *testing.T) {
 		t.Fatalf("unsafe paths were not skipped: %+v", rep)
 	}
 }
+
+func TestImportSCIPHonorsTraceignore(t *testing.T) {
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".traceignore"), []byte("ignored/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(repo, "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	var doc []byte
+	doc = append(doc, encodeBytesField(1, []byte("ignored/secret.ts"))...)
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(0, "scip-ts npm a 1.0 ignored/Hidden().", scipRoleDef))...)
+	scipFile := filepath.Join(repo, "ignored.scip")
+	if err := os.WriteFile(scipFile, encodeBytesField(2, doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ImportSCIP(context.Background(), repo, scipFile, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Documents != 0 || rep.Symbols != 0 {
+		t.Fatalf(".traceignore did not exclude SCIP document: %+v", rep)
+	}
+}

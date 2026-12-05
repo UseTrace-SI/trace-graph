@@ -11,10 +11,19 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
 	"github.com/spf13/cobra"
 )
+
+func requireRepoState(ctx context.Context, db *sql.DB, repo string) error {
+	var indexed int64
+	if err := db.QueryRowContext(ctx, "SELECT indexed_at FROM repo_state WHERE repo=?", repo).Scan(&indexed); err != nil {
+		return fmt.Errorf("index unavailable; run trace-graph refresh: %w", err)
+	}
+	return nil
+}
 
 type inspectHunk struct {
 	File     string       `json:"file"`
@@ -83,7 +92,8 @@ func inspectCmd() *cobra.Command {
 func inspectChangesCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "changes", Short: "Map git diff hunks to symbols in the graph", RunE: func(cmd *cobra.Command, _ []string) error {
-		ctx := cmd.Context()
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
 		diff, err := runGitDiff(ctx, repoPath)
 		if err != nil {
 			return err
@@ -95,6 +105,9 @@ func inspectChangesCmd() *cobra.Command {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(ctx, db, repoPath); err != nil {
+			return err
+		}
 
 		// Load symbols with end lines.
 		rows, err := db.QueryContext(ctx, `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048),COALESCE(c.end_line,s.line) FROM symbols s LEFT JOIN symbol_content c ON c.symbol_id=s.id WHERE s.repo=? ORDER BY s.file,s.line,s.id`, repoPath)
@@ -166,7 +179,11 @@ func inspectChangesCmd() *cobra.Command {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
 		}
 		for _, h := range report.Hunks {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s  lines %d-%d\n", h.File, h.NewStart, h.NewStart+h.NewLines-1)
+			endLine := h.NewStart + h.NewLines - 1
+			if h.NewLines <= 0 {
+				endLine = h.NewStart
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s  lines %d-%d\n", h.File, h.NewStart, endLine)
 			for _, s := range h.Symbols {
 				fmt.Fprintf(cmd.OutOrStdout(), "  %s:%d  %s  %s\n", s.File, s.Line, s.Kind, s.Name)
 			}
@@ -194,10 +211,14 @@ type diffHunk struct {
 
 func runGitDiff(ctx context.Context, repo string) (string, error) {
 	const maxDiffBytes = 8 << 20 // bound memory on large or hostile repositories
-	attempts := [][]string{
-		{"diff", "HEAD", "--no-color", "--no-ext-diff"},
-		{"diff", "--cached", "--no-color", "--no-ext-diff"},
-		{"diff", "--no-color", "--no-ext-diff"},
+	gitFlags := []string{"-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.relative=false"}
+	hasHEAD := graph.LocalGitCommand(ctx, repo, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
+	attempts := [][]string{append(append([]string{}, gitFlags...), "diff", "HEAD", "-U0", "--no-color", "--no-ext-diff")}
+	if !hasHEAD {
+		attempts = [][]string{
+			append(append([]string{}, gitFlags...), "diff", "--cached", "-U0", "--no-color", "--no-ext-diff"),
+			append(append([]string{}, gitFlags...), "diff", "-U0", "--no-color", "--no-ext-diff"),
+		}
 	}
 	var lastErr error
 	for _, a := range attempts {
@@ -212,11 +233,16 @@ func runGitDiff(ctx context.Context, repo string) (string, error) {
 			continue
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(pipe, maxDiffBytes+1))
+		if len(raw) > maxDiffBytes {
+			_ = pipe.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			return "", fmt.Errorf("diff exceeds %d bytes", maxDiffBytes)
+		}
 		waitErr := cmd.Wait()
 		if readErr == nil && waitErr == nil {
-			if len(raw) > maxDiffBytes {
-				return "", fmt.Errorf("diff exceeds %d bytes", maxDiffBytes)
-			}
 			return string(raw), nil
 		}
 		if readErr != nil {
@@ -310,12 +336,16 @@ func gitPathMapper(ctx context.Context, repo string) func(string) string {
 func inspectTracePathCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "trace-path <caller> <callee>", Short: "Shortest path between two symbols through the call graph", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
-		ctx := cmd.Context()
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
 		db, err := readIndex()
 		if err != nil {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(ctx, db, repoPath); err != nil {
+			return err
+		}
 
 		start, err := resolveSymbol(ctx, db, repoPath, args[0])
 		if err != nil {
@@ -340,10 +370,14 @@ func inspectTracePathCmd() *cobra.Command {
 			}
 			symbols[s.ID] = s
 		}
+		if err := symRows.Err(); err != nil {
+			symRows.Close()
+			return err
+		}
 		symRows.Close()
 
-		// Adjacency (undirected) over call edges.
-		adj := map[string]map[string]bool{}
+		// Directed adjacency over call edges.
+		adjSet := map[string]map[string]bool{}
 		relRows, err := db.QueryContext(ctx, `SELECT t.from_id, t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind='call' AND t.to_id IS NOT NULL`, repoPath)
 		if err != nil {
 			return err
@@ -354,16 +388,25 @@ func inspectTracePathCmd() *cobra.Command {
 				relRows.Close()
 				return err
 			}
-			if adj[from] == nil {
-				adj[from] = map[string]bool{}
+			if adjSet[from] == nil {
+				adjSet[from] = map[string]bool{}
 			}
-			if adj[to] == nil {
-				adj[to] = map[string]bool{}
-			}
-			adj[from][to] = true
-			adj[to][from] = true
+			adjSet[from][to] = true
+		}
+		if err := relRows.Err(); err != nil {
+			relRows.Close()
+			return err
 		}
 		relRows.Close()
+		adj := make(map[string][]string, len(adjSet))
+		for from, tos := range adjSet {
+			list := make([]string, 0, len(tos))
+			for to := range tos {
+				list = append(list, to)
+			}
+			sort.Strings(list)
+			adj[from] = list
+		}
 
 		// BFS.
 		parent := map[string]string{start.ID: ""}
@@ -372,7 +415,7 @@ func inspectTracePathCmd() *cobra.Command {
 		for len(queue) > 0 && !found {
 			cur := queue[0]
 			queue = queue[1:]
-			for nxt := range adj[cur] {
+			for _, nxt := range adj[cur] {
 				if _, ok := parent[nxt]; ok {
 					continue
 				}
@@ -471,12 +514,16 @@ func resolveSymbol(ctx context.Context, db *sql.DB, repo, selector string) (code
 func inspectDeadCodeCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "dead-code", Short: "List symbols with no callers", RunE: func(cmd *cobra.Command, _ []string) error {
-		ctx := cmd.Context()
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
 		db, err := readIndex()
 		if err != nil {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(ctx, db, repoPath); err != nil {
+			return err
+		}
 
 		incoming := map[string]bool{}
 		rows, err := db.QueryContext(ctx, `SELECT t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind IN ('call','dispatch') AND t.to_id IS NOT NULL`, repoPath)
@@ -490,6 +537,10 @@ func inspectDeadCodeCmd() *cobra.Command {
 				return err
 			}
 			incoming[id] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
 		}
 		rows.Close()
 
@@ -511,6 +562,10 @@ func inspectDeadCodeCmd() *cobra.Command {
 				continue
 			}
 			symbols = append(symbols, s)
+		}
+		if err := symRows.Err(); err != nil {
+			symRows.Close()
+			return err
 		}
 		symRows.Close()
 		publicSymbols(symbols)
@@ -539,10 +594,10 @@ func isEntryPointOrTest(s codeSymbol) bool {
 	if name == "main" || name == "init" {
 		return true
 	}
-	if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Benchmark") || strings.HasPrefix(name, "Example") {
+	if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Benchmark") || strings.HasPrefix(name, "Example") || strings.HasPrefix(name, "Fuzz") || strings.HasPrefix(name, "test_") {
 		return true
 	}
-	if strings.Contains(s.File, "_test.") {
+	if strings.Contains(s.File, "_test.") || strings.Contains(s.File, ".test.") || strings.Contains(s.File, ".spec.") {
 		return true
 	}
 	if strings.Contains(s.File, "/testdata/") {
@@ -556,12 +611,16 @@ func isEntryPointOrTest(s codeSymbol) bool {
 func inspectBoundariesCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "boundaries", Short: "List module/package boundaries and cross-boundary calls", RunE: func(cmd *cobra.Command, _ []string) error {
-		ctx := cmd.Context()
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
 		db, err := readIndex()
 		if err != nil {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(ctx, db, repoPath); err != nil {
+			return err
+		}
 
 		// namespace per symbol
 		nsMap := map[string]string{}
@@ -576,6 +635,10 @@ func inspectBoundariesCmd() *cobra.Command {
 				return err
 			}
 			nsMap[id] = ns
+		}
+		if err := nsRows.Err(); err != nil {
+			nsRows.Close()
+			return err
 		}
 		nsRows.Close()
 
@@ -604,6 +667,10 @@ func inspectBoundariesCmd() *cobra.Command {
 			}
 			symName[id] = name
 		}
+		if err := symRows.Err(); err != nil {
+			symRows.Close()
+			return err
+		}
 		symRows.Close()
 
 		relRows, err := db.QueryContext(ctx, `SELECT t.from_id, t.to_id, r.file, r.line FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind='call' AND t.to_id IS NOT NULL`, repoPath)
@@ -630,6 +697,10 @@ func inspectBoundariesCmd() *cobra.Command {
 				File:         file,
 				Line:         line,
 			})
+		}
+		if err := relRows.Err(); err != nil {
+			relRows.Close()
+			return err
 		}
 		relRows.Close()
 		sort.Slice(cross, func(i, j int) bool {

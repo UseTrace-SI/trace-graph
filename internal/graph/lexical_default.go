@@ -79,17 +79,17 @@ var lexPatterns = map[string][]lexPattern{
 }
 
 var (
-	rustInlineModLine = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{`)
-	jsExportedLine    = regexp.MustCompile(`^\s*export\b`)
-	jsExportList      = regexp.MustCompile(`(?m)^[ \t]*export[ \t]*\{([^}]*)\}[ \t]*;?[ \t]*$`)
-	jsExportDefault   = regexp.MustCompile(`(?m)^[ \t]*export[ \t]+default[ \t]+([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*$`)
-	cjsExportAssign   = regexp.MustCompile(`(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)[ \t]*=[ \t]*([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*$`)
-	cjsExportObject   = regexp.MustCompile(`\bmodule\.exports\s*=\s*\{`)
-	rustImpl          = regexp.MustCompile(`^\s*(?:unsafe\s+)?impl\b(?:\s*<[^{]*?>)?\s+(?:([A-Za-z_][\w:]*)(?:<[^{]*?>)?\s+for\s+)?([A-Za-z_][\w:]*)`)
-	heritageWord      = regexp.MustCompile(`\b(extends|implements|permits)\b`)
-	pyBases           = regexp.MustCompile(`^[ \t]*class[ \t]+[A-Za-z_]\w*[ \t]*\(`)
-	lexStaticWord     = regexp.MustCompile(`\b(?:static|private)\b`)
-	javaModifier      = wordSet("public protected private abstract static final synchronized native default strictfp transient sealed non-sealed")
+	rustInlineModLine     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*\{`)
+	jsExportedLine        = regexp.MustCompile(`^\s*export\b`)
+	jsExportList          = regexp.MustCompile(`(?m)^[ \t]*export[ \t]*\{([^}]*)\}[ \t]*;?[ \t]*$`)
+	jsDefaultExportedLine = regexp.MustCompile(`^\s*export\s+default\b`)
+	cjsExportAssign       = regexp.MustCompile(`(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)[ \t]*=[ \t]*([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*$`)
+	cjsExportObject       = regexp.MustCompile(`\bmodule\.exports\s*=\s*\{`)
+	rustImpl              = regexp.MustCompile(`^\s*(?:unsafe\s+)?impl\b(?:\s*<[^{]*?>)?\s+(?:([A-Za-z_][\w:]*)(?:<[^{]*?>)?\s+for\s+)?([A-Za-z_][\w:]*)`)
+	heritageWord          = regexp.MustCompile(`\b(extends|implements|permits)\b`)
+	pyBases               = regexp.MustCompile(`^[ \t]*class[ \t]+[A-Za-z_]\w*[ \t]*\(`)
+	lexStaticWord         = regexp.MustCompile(`\b(?:static|private)\b`)
+	javaModifier          = wordSet("public protected private abstract static final synchronized native default strictfp transient sealed non-sealed")
 )
 
 var lexKeywords = map[string]map[string]bool{
@@ -118,6 +118,9 @@ func lexDeclarationLanguage(lang string) bool { _, ok := lexPatterns[lang]; retu
 func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error) {
 	s := newLexSource(lang, src)
 	decls := lexDeclarations(lang, s)
+	if IsJSTestFile(rel) {
+		decls = addJSTestDeclarations(lang, s, decls)
+	}
 	// Hashes keep string literals: a literal-only edit is a source change.
 	hashText := maskSource(lang, src, true)
 	for _, d := range decls {
@@ -133,7 +136,8 @@ func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error
 			out.relation(id, d.id, d.name, super.name, super.kind, d.line, "lextype\x1f"+super.qualifier)
 		}
 	}
-	for _, call := range lexCalls(lang, s, decls) {
+	calls := lexCalls(lang, s, decls)
+	for _, call := range calls {
 		line, column := s.position(call.offset)
 		out.relation(goRelationID(call.from.id, call.name, line, column), call.from.id, call.from.name, call.name, "call", line, call.hint)
 	}
@@ -143,6 +147,7 @@ func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error
 			callables = append(callables, d)
 		}
 	}
+	hono := writeHonoEvidence(lang, rel, s, decls, calls, out)
 	writeLexRelations(lang, repo, rel, s, out, func(offset int) (string, string) {
 		if from := innermost(callables, offset); from != nil {
 			return from.id, from.name
@@ -156,7 +161,7 @@ func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error
 			}
 		}
 		return lexBound(chain, name)
-	})
+	}, hono)
 	return len(decls), nil
 }
 
@@ -275,7 +280,7 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 					break
 				}
 				d := &lexDecl{name: name, kind: p.kind, offset: segStart, paramStart: segStart + m[3], line: line, callable: p.callable, scope: p.scope, signature: strings.TrimSpace(seg)}
-				d.exported = (lang == "javascript" || lang == "typescript") && jsExportedLine.MatchString(seg)
+				d.exported = (lang == "javascript" || lang == "typescript") && jsExportedLine.MatchString(seg) && !jsDefaultExportedLine.MatchString(seg)
 				if scope != nil {
 					d.container = scope.name
 					switch {
@@ -313,18 +318,19 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 		}
 	}
 	if lang == "javascript" || lang == "typescript" {
-		// `export { a, b as c }` and `export default name` export earlier
-		// module-level declarations.
+		// Only a local export under its own name marks the declaration itself
+		// as a named export. An export-from statement has no local binding.
 		exported := map[string]bool{}
-		for _, m := range jsExportList.FindAllStringSubmatch(s.mask, -1) {
-			for _, item := range strings.Split(m[1], ",") {
-				if fields := strings.Fields(item); len(fields) > 0 && fields[0] != "type" {
-					exported[fields[0]] = true
+		for _, m := range jsExportList.FindAllStringSubmatchIndex(s.mask, -1) {
+			if token, _ := s.identAt(m[1]); token == "from" && !strings.HasSuffix(strings.TrimSpace(s.mask[m[0]:m[1]]), ";") {
+				continue
+			}
+			for _, item := range strings.Split(s.mask[m[2]:m[3]], ",") {
+				name, alias, typeOnly := jsNamedSpecifier(item)
+				if name != "" && name == alias && !typeOnly {
+					exported[name] = true
 				}
 			}
-		}
-		for _, m := range jsExportDefault.FindAllStringSubmatch(s.mask, -1) {
-			exported[m[1]] = true
 		}
 		// CommonJS: `exports.f = f` and shorthand `module.exports = { f }`
 		// entries export the local f; `{ f: g }` exports g as f and is
@@ -914,6 +920,9 @@ func lexAssignLocals(lang string, s *lexSource, callables []*lexDecl) {
 	// A Python function's scope starts after its name: the def line holds
 	// its own name (bound in the enclosing scope) and its parameters.
 	scopeStart := func(d *lexDecl) int {
+		if d.kind == "test" {
+			return d.paramStart - 1 // callback parameters belong to this test, including inside a suite
+		}
 		if lang == "python" {
 			return d.paramStart
 		}

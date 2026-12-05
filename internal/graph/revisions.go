@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -33,22 +34,25 @@ type revision struct {
 	excluded func(string) bool
 }
 type RevisionPair struct {
-	BaseCommit string `json:"base_commit"`
-	HeadCommit string `json:"head_commit"`
-	PolicyHash string `json:"policy_hash"`
-	root       string
-	base, head revision
-	excluded   func(string) bool
+	BaseCommit         string `json:"base_commit"`
+	HeadCommit         string `json:"head_commit"`
+	PolicyHash         string `json:"policy_hash"`
+	ReviewPolicyCommit string `json:"review_policy_commit,omitempty"`
+	root               string
+	base, head         revision
+	excluded           func(string) bool
 }
 type RevisionStats struct {
-	Files        int   `json:"files"`
-	Excluded     int   `json:"excluded"`
-	NonRegular   int   `json:"non_regular"`
-	Observations int   `json:"observations"`
-	SourceBytes  int64 `json:"source_bytes"`
-	sources      []revisionSource
-	paths        map[string]bool
-	shapes       map[string]symbolShape
+	Files             int          `json:"files"`
+	Excluded          int          `json:"excluded"`
+	NonRegular        int          `json:"non_regular"`
+	Observations      int          `json:"observations"`
+	SourceBytes       int64        `json:"source_bytes"`
+	GoTypes           *goTypeStats `json:"go_types,omitempty"`
+	sources           []revisionSource
+	paths             map[string]bool
+	shapes            map[string]symbolShape
+	typeScriptConfigs map[string]bool
 }
 
 // Git flags are probed once so an older Git is not handed an option it cannot
@@ -294,6 +298,12 @@ func (e revisionEntry) regular() bool {
 // Exclusions are the union of the working policy and both committed policies;
 // removing a later ignore rule never exposes a previously excluded source.
 func PrepareRevisionPair(ctx context.Context, root, base, head string) (*RevisionPair, error) {
+	return PrepareRevisionPairWithPolicy(ctx, root, base, head, "")
+}
+
+// PrepareRevisionPairWithPolicy carries the original PR merge base's ignore
+// policy into the two analyzed revisions of a follow-up review.
+func PrepareRevisionPairWithPolicy(ctx context.Context, root, base, head, policyRef string) (*RevisionPair, error) {
 	canonical, err := filepath.Abs(root)
 	if err != nil {
 		return nil, err
@@ -334,14 +344,31 @@ func PrepareRevisionPair(ctx context.Context, root, base, head string) (*Revisio
 	if err != nil {
 		return nil, err
 	}
+	policies := [][]byte{current, before.policy, after.policy}
+	var policyCommit string
+	var ignoreReviewBase func(string) bool
+	if policyRef != "" {
+		policyCommit, err = resolveCommit(ctx, canonical, policyRef)
+		if err != nil {
+			return nil, fmt.Errorf("resolving the review policy commit: %w", err)
+		}
+		policy, err := listRevision(ctx, canonical, policyCommit)
+		if err != nil {
+			return nil, fmt.Errorf("reading the review policy commit: %w", err)
+		}
+		policies = append(policies, policy.policy)
+		ignoreReviewBase = policy.excluded
+	}
 	sum := sha256.New()
-	for _, policy := range [][]byte{current, before.policy, after.policy} {
+	for _, policy := range policies {
 		digest := sha256.Sum256(policy)
 		sum.Write(digest[:])
 	}
-	return &RevisionPair{BaseCommit: baseID, HeadCommit: headID, PolicyHash: fmt.Sprintf("%x", sum.Sum(nil)), root: canonical, base: before, head: after, excluded: func(file string) bool {
-		return excludedSource(file) || ignoreCurrent(file) || before.excluded(file) || after.excluded(file)
-	}}, nil
+	return &RevisionPair{BaseCommit: baseID, HeadCommit: headID, PolicyHash: fmt.Sprintf("%x", sum.Sum(nil)), ReviewPolicyCommit: policyCommit,
+		root: canonical, base: before, head: after, excluded: func(file string) bool {
+			return excludedSource(file) || ignoreCurrent(file) || before.excluded(file) || after.excluded(file) ||
+				(ignoreReviewBase != nil && ignoreReviewBase(file))
+		}}, nil
 }
 
 type revisionBatch struct {
@@ -416,6 +443,16 @@ func (b *revisionBatch) stop(success bool) error {
 // A revision can only be analyzed into an ephemeral in-memory index. This
 // prevents a caller accidentally replacing the project's persistent graph.
 func (p *RevisionPair) Analyze(ctx context.Context, side string, db *sql.DB) (RevisionStats, error) {
+	return p.analyze(ctx, side, db, false)
+}
+
+// AnalyzeForReview resolves Go call targets from the committed source and
+// inventory, leaving the working tree and the cached project graph unused.
+func (p *RevisionPair) AnalyzeForReview(ctx context.Context, side string, db *sql.DB) (RevisionStats, error) {
+	return p.analyze(ctx, side, db, true)
+}
+
+func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, reviewCalls bool) (RevisionStats, error) {
 	stats := RevisionStats{}
 	selected := p.base
 	if side == "head" {
@@ -484,11 +521,22 @@ func (p *RevisionPair) Analyze(ctx context.Context, side string, db *sql.DB) (Re
 	}
 	writer := &indexWriter{tx: tx, moduleOverride: &module, maxRecords: 100000, shapes: map[string]symbolShape{}}
 	defer writer.close()
+	var goFiles revisionGoFiles
+	if reviewCalls && goTypesEnabled {
+		goFiles = collectRevisionGoFiles(selected.entries)
+	}
+	inventory := make(map[string]bool, len(selected.entries))
+	configs := map[string]revisionEntry{}
 	for _, entry := range selected.entries {
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		if p.excluded(entry.file) {
+		excluded := p.excluded(entry.file)
+		inventory[entry.file] = !excluded && entry.regular()
+		if strings.HasSuffix(entry.file, ".json") {
+			configs[entry.file] = entry
+		}
+		if excluded {
 			stats.Excluded++
 			continue
 		}
@@ -506,6 +554,9 @@ func (p *RevisionPair) Analyze(ctx context.Context, side string, db *sql.DB) (Re
 		if err != nil {
 			return stats, err
 		}
+		if goFiles.contains(entry.file) {
+			goFiles.retain(entry.file, data)
+		}
 		batch := writer.batch(entry.file)
 		if _, err := analyzeFile(p.root, entry.file, entry.file, data, batch); err != nil {
 			return stats, err
@@ -520,6 +571,41 @@ func (p *RevisionPair) Analyze(ctx context.Context, side string, db *sql.DB) (Re
 	if err := resolveCalls(ctx, tx, p.root); err != nil {
 		return stats, err
 	}
+	paths := make([]string, 0, len(stats.sources))
+	sourcePaths := make(map[string]bool, len(stats.sources))
+	for _, source := range stats.sources {
+		paths = append(paths, source.file)
+		sourcePaths[source.file] = true
+	}
+	if reviewCalls {
+		stats.typeScriptConfigs = map[string]bool{}
+	}
+	aliases, err := collectTSAliases(ctx, sourcePaths, tsAliasInventory{files: inventory, excluded: p.excluded}, func(name string) ([]byte, bool, error) {
+		entry, exists := configs[name]
+		if !exists || !inventory[name] || entry.size > maxTSConfigBytes {
+			return nil, exists, nil
+		}
+		if reviewCalls {
+			stats.typeScriptConfigs[name] = true
+		}
+		data, err := batch.read(entry, maxTSConfigBytes)
+		return data, true, err
+	})
+	if err != nil {
+		return stats, fmt.Errorf("reading committed TypeScript path mappings: %w", err)
+	}
+	if err := resolveLexicalFiles(ctx, tx, p.root, paths, aliases); err != nil {
+		return stats, fmt.Errorf("resolving committed imports and lexical calls: %w", err)
+	}
+	if reviewCalls {
+		typeStats, err := resolveGoTypes(ctx, tx, p.root, module, goFiles.sources, goFiles.overBudget, goTypeOptions{
+			unseenFiles: goFiles.unseen, reviewCalls: true,
+		})
+		if err != nil {
+			return stats, fmt.Errorf("resolving committed Go calls: %w", err)
+		}
+		stats.GoTypes = &typeStats
+	}
 	if err := batch.stop(true); err != nil {
 		return stats, err
 	}
@@ -529,4 +615,38 @@ func (p *RevisionPair) Analyze(ctx context.Context, side string, db *sql.DB) (Re
 	stats.Observations = writer.records
 	stats.shapes = writer.shapes
 	return stats, nil
+}
+
+// IsolatedTypeScriptConfigChanges identifies changes confined to config
+// files the analyzer consulted. Identical remaining tree entries let a caller
+// compare the same observed call site without conflating source edits.
+func (p *RevisionPair) IsolatedTypeScriptConfigChanges(base, head RevisionStats, limit int) []string {
+	if len(base.typeScriptConfigs)+len(head.typeScriptConfigs) == 0 {
+		return nil
+	}
+	previous := make(map[string]revisionEntry, len(p.base.entries))
+	for _, entry := range p.base.entries {
+		previous[entry.file] = entry
+	}
+	var changes []string
+	add := func(name string) bool {
+		if len(changes) == limit || (!base.typeScriptConfigs[name] && !head.typeScriptConfigs[name]) {
+			return false
+		}
+		changes = append(changes, name)
+		return true
+	}
+	for _, entry := range p.head.entries {
+		if previous[entry.file] != entry && !add(entry.file) {
+			return nil
+		}
+		delete(previous, entry.file)
+	}
+	for name := range previous {
+		if !add(name) {
+			return nil
+		}
+	}
+	sort.Strings(changes)
+	return changes
 }

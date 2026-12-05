@@ -37,8 +37,7 @@ func TestReportCommandMarkdownAndHTML(t *testing.T) {
 		"## Symbol Breakdown",
 		"## Hotspot Files",
 		"`main.go`",
-		"`Alpha`",
-		"`Beta`",
+		"**Unresolved calls:**",
 	} {
 		if !strings.Contains(md, want) {
 			t.Fatalf("markdown report missing %q:\n%s", want, md)
@@ -61,7 +60,6 @@ func TestReportCommandMarkdownAndHTML(t *testing.T) {
 		"Content-Security-Policy",
 		"Trace Graph Architecture Report",
 		"main.go",
-		"Alpha",
 		`id="filter"`,
 	} {
 		if !strings.Contains(doc, want) {
@@ -82,5 +80,14 @@ func TestReportCommandMarkdownAndHTML(t *testing.T) {
 	}
 	if rep.Files != 1 || rep.Symbols < 3 {
 		t.Fatalf("unexpected report counts: %+v", rep)
+	}
+	if rep.CallEdges+rep.UnresolvedCalls != 3 {
+		t.Fatalf("expected all three call observations to be counted: %+v", rep)
+	}
+	if rep.CallEdges > 0 && (!strings.Contains(md, "`Alpha`") || !strings.Contains(doc, "Alpha")) {
+		t.Fatal("the resolved call is missing from a report")
+	}
+	if rep.CallEdges == 0 && (!strings.Contains(md, "no resolved call relationships") || !strings.Contains(doc, "Unresolved calls: 3")) {
+		t.Fatal("the report does not explain missing call targets")
 	}
 }
