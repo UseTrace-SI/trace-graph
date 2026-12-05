@@ -200,6 +200,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 	// are stored here, by this goroutine alone, in walk order, so a
 	// generation is identical to a sequential one.
 	pipeline := newIndexPipeline()
+	var typeScript tsAliases
 	apply := func(job *indexJob) error {
 		addGoSource := func() {
 			if job.typeChecked && !goOverBudget {
@@ -293,11 +294,16 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 			pipeline.start(job, func() { job.analyze(root, w, digestPrefix) })
 		}
 		return pipeline.push(job, apply)
+	}, func(inventory tsAliasInventory, read tsConfigReader) error {
+		var err error
+		typeScript, err = collectTSAliases(ctx, seen, inventory, read)
+		return err
 	})
 	if err == nil {
 		err = pipeline.drain(apply)
 	}
 	if err != nil {
+		pipeline.wait()
 		return Report{}, fmt.Errorf("indexing repository: %w", err)
 	}
 	var deleted []string
@@ -316,7 +322,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	resolve, err := resolutionNeeded(ctx, tx, root, analyzed > 0 || len(deleted) > 0, dirDigest)
+	resolve, err := resolutionNeeded(ctx, tx, root, analyzed > 0 || len(deleted) > 0, dirDigest, typeScript.digest)
 	if err != nil {
 		return Report{}, err
 	}
@@ -324,13 +330,13 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		if goSources, err = readUnchangedGoSources(root, goSources); err != nil {
 			return Report{}, fmt.Errorf("reading Go sources: %w", err)
 		}
-		if err := resolveRepository(ctx, tx, root, goSources, goOverBudget); err != nil {
+		if err := resolveRepository(ctx, tx, root, goSources, goOverBudget, typeScript); err != nil {
 			return Report{}, err
 		}
 		// The fingerprint lives inside the pass record, so a resolution
 		// written by a binary that does not record it (and may have seen
 		// other directory contents) forces the next pass.
-		if _, err := tx.ExecContext(ctx, "UPDATE repo_resolution SET detail=json_set(detail,'$.go_dirs_digest',?) WHERE repo=?", dirDigest, root); err != nil {
+		if _, err := tx.ExecContext(ctx, "UPDATE repo_resolution SET detail=json_set(detail,'$.go_dirs_digest',?,'$.tsconfig_digest',?) WHERE repo=?", dirDigest, typeScript.digest, root); err != nil {
 			return Report{}, err
 		}
 	}
@@ -389,20 +395,20 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 // With no changed or deleted file, a complete previous pass is still exact,
 // so an unchanged refresh skips the work, unless the Go files beside the
 // indexed ones changed (dirDigest).
-func resolutionNeeded(ctx context.Context, tx *sql.Tx, root string, changed bool, dirDigest string) (bool, error) {
+func resolutionNeeded(ctx context.Context, tx *sql.Tx, root string, changed bool, dirDigest, tsconfigDigest string) (bool, error) {
 	if changed {
 		return true, nil
 	}
 	var complete int
-	var previous sql.NullString
-	err := tx.QueryRowContext(ctx, "SELECT complete,json_extract(detail,'$.go_dirs_digest') FROM repo_resolution WHERE repo=?", root).Scan(&complete, &previous)
+	var previous, previousTS sql.NullString
+	err := tx.QueryRowContext(ctx, "SELECT complete,json_extract(detail,'$.go_dirs_digest'),json_extract(detail,'$.tsconfig_digest') FROM repo_resolution WHERE repo=?", root).Scan(&complete, &previous, &previousTS)
 	if err == sql.ErrNoRows {
 		return true, nil
 	}
 	if err != nil {
 		return true, err
 	}
-	return complete != 1 || !previous.Valid || previous.String != dirDigest, nil
+	return complete != 1 || !previous.Valid || previous.String != dirDigest || !previousTS.Valid || previousTS.String != tsconfigDigest, nil
 }
 
 // goDirectoryDigest fingerprints the Go file entries (name and type) of the
@@ -450,7 +456,7 @@ func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 }
 
 // resolveRepository recomputes every relation target of a generation.
-func resolveRepository(ctx context.Context, tx *sql.Tx, root string, goSources []goSource, goOverBudget bool) error {
+func resolveRepository(ctx context.Context, tx *sql.Tx, root string, goSources []goSource, goOverBudget bool, aliases tsAliases) error {
 	// Edges derived by the Go type pass depend on other files, so they are
 	// always rebuilt. Lexical implements edges belong to their file.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM relations WHERE repo=? AND kind IN ('implements','dispatch') AND id IN (SELECT relation_id FROM relation_targets WHERE hint='implements' OR substr(hint,1,9)='dispatch:')", root); err != nil {
@@ -459,10 +465,10 @@ func resolveRepository(ctx context.Context, tx *sql.Tx, root string, goSources [
 	if err := resolveCalls(ctx, tx, root); err != nil {
 		return err
 	}
-	if err := resolveLexical(ctx, tx, root); err != nil {
+	if err := resolveLexical(ctx, tx, root, aliases); err != nil {
 		return fmt.Errorf("resolving imports and lexical calls: %w", err)
 	}
-	stats, err := resolveGoTypes(ctx, tx, root, moduleName(root), goSources, goOverBudget)
+	stats, err := resolveGoTypes(ctx, tx, root, moduleName(root), goSources, goOverBudget, goTypeOptions{})
 	if err != nil {
 		return fmt.Errorf("resolving Go types: %w", err)
 	}

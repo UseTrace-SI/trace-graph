@@ -45,7 +45,7 @@ context, and inspect commands over manual file scanning.
 STRICT MODE: mandatory tool-use rules
 - Always run trace-graph context or inspect before modifying a symbol.
 - Always check trace-graph impact before changing a function signature.
-- Never edit code without consulting trace-graph dead-code and boundaries.
+- Never edit code without consulting trace-graph inspect dead-code and trace-graph inspect boundaries.
 - Treat unresolved symbols as unknown: do not guess targets.
 - Re-run trace-graph refresh after every edit and verify affected hunks.
 `

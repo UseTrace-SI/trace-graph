@@ -46,16 +46,17 @@ type reportCallEdge struct {
 }
 
 type graphReport struct {
-	Protocol   int                `json:"protocol"`
-	Repo       string             `json:"repo"`
-	IndexedAt  int64              `json:"indexed_at"`
-	Files      int                `json:"files"`
-	Symbols    int                `json:"symbols"`
-	CallEdges  int                `json:"call_edges"`
-	Kinds      []reportCount      `json:"kinds"`
-	TopFiles   []reportFileStat   `json:"top_files"`
-	TopSymbols []reportSymbolStat `json:"top_symbols"`
-	Calls      []reportCallEdge   `json:"calls"`
+	Protocol        int                `json:"protocol"`
+	Repo            string             `json:"repo"`
+	IndexedAt       int64              `json:"indexed_at"`
+	Files           int                `json:"files"`
+	Symbols         int                `json:"symbols"`
+	CallEdges       int                `json:"call_edges"`
+	UnresolvedCalls int                `json:"unresolved_calls"`
+	Kinds           []reportCount      `json:"kinds"`
+	TopFiles        []reportFileStat   `json:"top_files"`
+	TopSymbols      []reportSymbolStat `json:"top_symbols"`
+	Calls           []reportCallEdge   `json:"calls"`
 }
 
 func buildGraphReport(data vizData, top int) graphReport {
@@ -63,13 +64,14 @@ func buildGraphReport(data vizData, top int) graphReport {
 		top = 15
 	}
 	rep := graphReport{
-		Protocol:   1,
-		Repo:       data.Repo,
-		IndexedAt:  data.IndexedAt,
-		Kinds:      []reportCount{},
-		TopFiles:   []reportFileStat{},
-		TopSymbols: []reportSymbolStat{},
-		Calls:      []reportCallEdge{},
+		Protocol:        1,
+		Repo:            data.Repo,
+		IndexedAt:       data.IndexedAt,
+		UnresolvedCalls: data.UnresolvedCalls,
+		Kinds:           []reportCount{},
+		TopFiles:        []reportFileStat{},
+		TopSymbols:      []reportSymbolStat{},
+		Calls:           []reportCallEdge{},
 	}
 
 	kindCounts := map[string]int{}
@@ -207,11 +209,15 @@ func reportStamp(ms int64) string {
 }
 
 func renderReportMarkdown(r graphReport) string {
+	cell := func(s string) string {
+		s = strings.NewReplacer("\r", " ", "\n", " ", "`", "'", "|", `\|`).Replace(s)
+		return strings.TrimSpace(s)
+	}
 	var b strings.Builder
 	b.WriteString("# Trace Graph Architecture Report\n\n")
-	fmt.Fprintf(&b, "- **Repository:** `%s`\n", strings.ReplaceAll(r.Repo, "`", "'"))
+	fmt.Fprintf(&b, "- **Repository:** `%s`\n", cell(r.Repo))
 	fmt.Fprintf(&b, "- **Indexed at:** %s\n", reportStamp(r.IndexedAt))
-	fmt.Fprintf(&b, "- **Files:** %d · **Symbols:** %d · **Call edges:** %d\n\n", r.Files, r.Symbols, r.CallEdges)
+	fmt.Fprintf(&b, "- **Files:** %d · **Symbols:** %d · **Resolved calls:** %d · **Unresolved calls:** %d\n\n", r.Files, r.Symbols, r.CallEdges, r.UnresolvedCalls)
 
 	b.WriteString("## Symbol Breakdown\n\n")
 	if len(r.Kinds) == 0 {
@@ -219,7 +225,7 @@ func renderReportMarkdown(r graphReport) string {
 	} else {
 		b.WriteString("| Kind | Count |\n| --- | ---: |\n")
 		for _, k := range r.Kinds {
-			fmt.Fprintf(&b, "| `%s` | %d |\n", strings.ReplaceAll(k.Name, "`", "'"), k.Count)
+			fmt.Fprintf(&b, "| `%s` | %d |\n", cell(k.Name), k.Count)
 		}
 		b.WriteString("\n")
 	}
@@ -230,21 +236,21 @@ func renderReportMarkdown(r graphReport) string {
 	} else {
 		b.WriteString("| File | Symbols | Inbound Calls | Outbound Calls |\n| --- | ---: | ---: | ---: |\n")
 		for _, f := range r.TopFiles {
-			fmt.Fprintf(&b, "| `%s` | %d | %d | %d |\n", strings.ReplaceAll(f.File, "`", "'"), f.Symbols, f.InboundCalls, f.OutboundCalls)
+			fmt.Fprintf(&b, "| `%s` | %d | %d | %d |\n", cell(f.File), f.Symbols, f.InboundCalls, f.OutboundCalls)
 		}
 		b.WriteString("\n")
 	}
 
 	b.WriteString("## Most-Connected Symbols\n\n")
 	if len(r.TopSymbols) == 0 {
-		b.WriteString("_(no call relationships recorded)_\n\n")
+		b.WriteString("_(no resolved call relationships)_\n\n")
 	} else {
 		b.WriteString("| Symbol | Kind | Location | Inbound | Outbound |\n| --- | --- | --- | ---: | ---: |\n")
 		for _, s := range r.TopSymbols {
 			fmt.Fprintf(&b, "| `%s` | %s | `%s:%d` | %d | %d |\n",
-				strings.ReplaceAll(s.Name, "`", "'"),
-				strings.ReplaceAll(s.Kind, "|", `\|`),
-				strings.ReplaceAll(s.File, "`", "'"),
+				cell(s.Name),
+				cell(s.Kind),
+				cell(s.File),
 				s.Line,
 				s.InboundCalls,
 				s.OutboundCalls,
@@ -258,11 +264,11 @@ func renderReportMarkdown(r graphReport) string {
 		b.WriteString("| Caller | Callee | Resolution |\n| --- | --- | --- |\n")
 		for _, c := range r.Calls {
 			fmt.Fprintf(&b, "| `%s` (`%s`) | `%s` (`%s`) | %s |\n",
-				strings.ReplaceAll(c.FromSymbol, "`", "'"),
-				strings.ReplaceAll(c.FromFile, "`", "'"),
-				strings.ReplaceAll(c.ToSymbol, "`", "'"),
-				strings.ReplaceAll(c.ToFile, "`", "'"),
-				strings.ReplaceAll(c.Resolution, "|", `\|`),
+				cell(c.FromSymbol),
+				cell(c.FromFile),
+				cell(c.ToSymbol),
+				cell(c.ToFile),
+				cell(c.Resolution),
 			)
 		}
 		b.WriteString("\n")
@@ -333,8 +339,11 @@ func renderReportHTML(r graphReport) string {
   <div class="card"><div class="label">Symbols</div><div class="value">`)
 	fmt.Fprintf(&b, "%d", r.Symbols)
 	b.WriteString(`</div></div>
-  <div class="card"><div class="label">Call Edges</div><div class="value">`)
+  <div class="card"><div class="label">Resolved Calls</div><div class="value">`)
 	fmt.Fprintf(&b, "%d", r.CallEdges)
+	b.WriteString(`</div></div>
+  <div class="card"><div class="label">Unresolved Calls</div><div class="value">`)
+	fmt.Fprintf(&b, "%d", r.UnresolvedCalls)
 	b.WriteString(`</div></div>
   <div class="card"><div class="label">Symbol Kinds</div><div class="value">`)
 	fmt.Fprintf(&b, "%d", len(r.Kinds))
@@ -380,7 +389,7 @@ func renderReportHTML(r graphReport) string {
 	// Top symbols
 	b.WriteString(`<h2>Most-Connected Symbols</h2><div class="panel">`)
 	if len(r.TopSymbols) == 0 {
-		b.WriteString(`<div class="empty">No call relationships recorded.</div>`)
+		fmt.Fprintf(&b, `<div class="empty">No resolved call relationships. Unresolved calls: %d.</div>`, r.UnresolvedCalls)
 	} else {
 		b.WriteString(`<table><thead><tr><th>Symbol</th><th>Kind</th><th>Location</th><th class="num">Inbound</th><th class="num">Outbound</th></tr></thead><tbody>`)
 		for _, s := range r.TopSymbols {

@@ -74,7 +74,7 @@ func supportedLanguages() []string {
 	return out
 }
 
-const analyzerVersion = "treesitter-v8"
+const analyzerVersion = "treesitter-v10"
 
 func supportedFile(ext string) bool { _, ok := tsLangs[ext]; return ok }
 
@@ -97,8 +97,8 @@ var tsDeclarations = map[string]bool{
 	"enum_declaration": true, "function_signature": true, "method_signature": true, "abstract_method_signature": true,
 	// Rust
 	"function_item": true, "function_signature_item": true, "struct_item": true, "enum_item": true, "trait_item": true,
-	// C and C++
-	"function_declarator": true, "preproc_function_def": true,
+	// C and C++ (function_definition is named via its declarator)
+	"preproc_function_def": true,
 	// Ruby
 	"method": true, "singleton_method": true,
 }
@@ -122,11 +122,26 @@ func tsDeclarationName(node *ts.Node) *ts.Node {
 	if name := node.ChildByFieldName("name"); name != nil {
 		return name
 	}
-	if node.Kind() != "function_declarator" {
+	if node.Kind() != "function_definition" {
 		return nil
 	}
-	if declarator := node.ChildByFieldName("declarator"); declarator != nil && strings.HasSuffix(declarator.Kind(), "identifier") {
-		return declarator
+	declarator := node.ChildByFieldName("declarator")
+	for declarator != nil {
+		switch declarator.Kind() {
+		case "identifier", "field_identifier", "destructor_name", "operator_name":
+			return declarator
+		case "qualified_identifier", "scoped_identifier":
+			if name := declarator.ChildByFieldName("name"); name != nil {
+				return name
+			}
+			return declarator
+		default:
+			next := declarator.ChildByFieldName("declarator")
+			if next == nil {
+				return nil
+			}
+			declarator = next
+		}
 	}
 	return nil
 }
@@ -168,6 +183,9 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 		kind := node.Kind()
 		if nameNode := tsDeclarationName(node); nameNode != nil {
 			name := nameNode.Utf8Text(src)
+			if name == "_" {
+				return
+			}
 			line := int(node.StartPosition().Row) + 1
 			symKind := "func"
 			if strings.Contains(kind, "class") || strings.Contains(kind, "struct") || strings.Contains(kind, "enum") ||
@@ -223,7 +241,7 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 	// lexical containers, Tree-sitter symbols are never module-level targets,
 	// so these resolve to module files (and decorated Python handlers) only.
 	if lang := relationLanguage(rel); lang != "" {
-		writeLexRelations(lang, repo, rel, newLexSource(lang, string(src)), out, func(int) (string, string) { return "", "" }, nil)
+		writeLexRelations(lang, repo, rel, newLexSource(lang, string(src)), out, func(int) (string, string) { return "", "" }, nil, nil)
 	}
 	return n, nil
 }

@@ -29,7 +29,7 @@ trace-graph mcp                          # the same lookups as read-only MCP too
 
 ## What each language gets
 
-| Language (extensions) | Default build (`inventory-v11`) | Tree-sitter build (`treesitter-v8`) |
+| Language (extensions) | Default build (`inventory-v16`) | Tree-sitter build (`treesitter-v10`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -58,11 +58,12 @@ Registered in `newRoot` (`root.AddCommand`): `version`, `analyze`, `symbols`,
   ranks first, then names starting with a word, then BM25 with names
   weighted over split words over signatures.
 - `trace-graph neighbors <symbol-or-id>` — show definitions and direct callers (calls and interface dispatch).
-- `trace-graph impact <symbol-or-id> [--direction callers|callees|both] [--depth 3] [--limit 200] [--include-dispatch] [--json]` — transitive resolved-call report.
+- `trace-graph impact <symbol-or-id> [--direction callers|callees|both] [--depth 3] [--limit 200] [--include-dispatch] [--paths] [--json]` — transitive resolved-call report, with optional shortest traversal paths.
 - `trace-graph health` — index time, coverage, file warnings, resolved/unresolved call counts, call resolution, relationship kinds and the Go type pass as JSON.
+- `trace-graph report --format md|html` — architecture report with hotspot files, resolved call edges and counts of call sites that the analyzer could not resolve.
 - `trace-graph snapshot [--limit 1000000]` — stream a versioned `trace.graph/v1` NDJSON snapshot.
 - `trace-graph changes --base snapshot.ndjson` — compare a complete snapshot with the current index.
-- `trace-graph compare --base REF [--head REF] [--detect-renames]` — compare two local Git commits without changing the checkout.
+- `trace-graph compare --base REF [--head REF] [--detect-renames] [--detect-edited-renames] [--review-evidence]` — compare two local Git commits without changing the checkout.
 - `trace-graph def <name>` — show definitions and signatures for a symbol name.
 - `trace-graph cochange [--max-count 200] [--max-pairs 100000] [--max-log-bytes 8388608]` — list source-file pairs that change together, from a bounded `git log` stream.
 - `trace-graph capabilities` — JSON description of the compiled analyzer.
@@ -164,8 +165,9 @@ Production builds select Go 1.27.4 to include the patched certificate verifier. 
 
 `trace-graph capabilities` returns JSON for the analyzer actually compiled into
 the executable (at most eight limitations, which the Trace CLI enforces).
-Relationship kinds are `call`, `implements`, `dispatch`, `extends`, `import`
-and `route`; resolutions are `typed` (Go type checker), `lexical` (syntax
+Relationship kinds include `call`, `implements`, `dispatch`, `extends`, `import`,
+and `route`. Hono review evidence also records `route_driver` and `route_test`.
+Resolutions are `typed` (Go type checker), `lexical` (syntax
 evidence), `dynamic` (interface or function-value dispatch, target unknown),
 `module` (an import resolved to a repository file but not to a declaration)
 and `unresolved`. Unresolved and dynamic targets are never guessed.
@@ -216,18 +218,23 @@ Known limitation: these same-line checks count brackets in masked source, so
 a regular expression the masking does not recognize, or template-literal or
 JSX text holding `)` or `}`, can hide such a declaration or implementation. Imports
 resolve to repository files: relative JS/TS specifiers (including `./x.js`
-for a `./x.ts` source), Python relative and unique absolute modules, Rust
+for a `./x.ts` source) and explicit TypeScript path aliases, Python relative and unique absolute modules, Rust
 `crate::`/`self::`/`super::` paths and `mod` files, and Java class files.
-Package names and path aliases stay unresolved. A call, route handler or
+Dependency package imports stay unresolved unless an explicit alias points to
+local source. A call, route handler or
 `extends`/`implements` reference resolves only to exactly one declaration: a
 module-level declaration of the same file, an explicitly imported one, a
 member reached through a module binding or an imported or same-file type
 (static members; any for Python classes), a statically bound member of the
 caller's Java class, or a Java class of the same package. JavaScript and
-TypeScript named and namespace imports resolve only to exported declarations
-(`export`, export lists, `export default`, CommonJS `exports.f = f` and
-shorthand `module.exports = { f }`); default imports and `require` namespace
-values have unknown members; Python `import a.b` binds the package `a`. Names
+TypeScript named and namespace imports resolve to declarations exported under
+the requested name. For named re-exports through relative imports or local aliases,
+Graph follows up to 16 explicit forwards to the declaration. Missing or excluded
+modules, cycles, conflicting names, and type-only forwards leave the call
+unresolved. Wildcard, default and namespace re-exports remain module-level
+dependencies, and local export lists are recognized for unchanged names.
+CommonJS `exports.f = f` and shorthand `module.exports = { f }` still provide
+named declarations. Python `import a.b` binds the package `a`. Names
 bound as parameters or locals of the caller or of any enclosing function,
 names a file both imports and declares, reassigned module-level bindings,
 calls on `this`/`self` or on expressions, and names inside Rust inline `mod`
@@ -236,6 +243,19 @@ blocks (except `crate::` paths) never resolve. Express/Hono-style
 routes; an inline handler resolves only when it delegates to a single call,
 optionally inside one middleware call. Other languages use lexical inventory.
 
+TypeScript and JavaScript imports use `compilerOptions.paths` from the nearest
+`tsconfig.json` above the importing file. Graph handles comments, trailing commas,
+local relative `extends`, `baseUrl` for mapping destinations, exact aliases and
+ordered fallback targets. A wildcard with a longer prefix takes priority. When
+a mapping or target is ambiguous, excluded or declaration-only, the call stays
+unresolved. Config reads are limited to 64 KiB per file, 4 MiB per analysis and
+16 inheritance levels. Package config inheritance is supported for graphs only
+when the local config supplies both `paths` and `baseUrl` itself. TypeScript
+project file lists, compiler resolution modes, bundler plugins and package entry
+conditions are outside this lexical resolver's scope. Committed comparisons use
+the config from each commit. In a working checkout, editing only a config
+refreshes relation targets without reparsing unchanged sources.
+
 Tree-sitter builds report observed calls and unresolved targets explicitly,
 name declarations from an explicit per-grammar list, and record the same
 imports and routes; their symbols are not import or handler targets except
@@ -243,8 +263,8 @@ decorated Python route functions.
 
 Graph honors the same project-root `.traceignore` syntax as CLI capture. An
 excluded file's old derived symbols disappear on the next successful generation.
-This upgrade (analyzer `inventory-v11`, Tree-sitter `treesitter-v8`) re-analyzes
-every file once on the next refresh; existing data is kept until then.
+The updated analyzer versions trigger one full index refresh.
+Existing data is kept until that refresh succeeds.
 
 ## Impact, health and graph snapshots
 
@@ -296,6 +316,59 @@ revision, 64 KiB per policy or signature, 32 MiB of symbol metadata per revision
 type-aware behavioral analysis and complete file-only Git diffs remain outside
 this command.
 
+`--review-evidence` returns a compact protocol-1 JSON report for `trace review
+--with-impact`. It lists up to 24 substantive symbol changes, with removals and
+signature changes first, and up to six resolved direct call sites per symbol
+per revision. When the symbol cap is reached, Graph takes turns among files
+within each kind of change. It ranks each file's changed symbols by the larger
+of their base and head distinct-caller-file counts. Caller locations belong to
+the labeled revision. The report
+counts omitted changes and flags capped caller lists. The optional `upstream`
+field traces up to three calls and 24 caller symbols per changed symbol and
+revision. It reports up to three indirect caller paths and three candidate test
+files reached through resolved calls. Go candidates use `_test.go`. JavaScript
+and TypeScript candidates use `.test` or `.spec` before the source extension
+and appear in `js_test_paths`. The default analyzer can follow simple inline
+`test` and `it` callbacks tied to `node:test`, Vitest, or `@jest/globals`,
+including inside their imported `describe` and `suite` callbacks. Each path
+lists the declarations nearest to the changed symbol first. Graph uses static
+calls and filename conventions, without loading test-runner configuration.
+The default analyzer also reports up to three HTTP route test candidates in
+`route_tests`. It matches a literal `Request` path and a known HTTP method to a
+unique literal registration on the same Hono app. It recognizes the GET default,
+common literal methods in simple option objects, and Hono's HEAD-to-GET dispatch.
+The test can build the request directly or use one local forwarding helper.
+Dynamic options can yield a path-only match when the registration is unique for
+the path. Method matches have priority over path-only matches. The reported line
+is the request site, and `method` is present for a known method. Middleware and
+test outcomes require reading or running the test.
+`base_call_coverage` and `head_call_coverage` report observed and resolved static
+calls across each ephemeral index. `by_extension` breaks down each count and
+also reports type-checked Go targets, dynamic calls, and Go built-in calls or
+type conversions. The report flags partial paths when it reaches a traversal
+cap or exhausts the three-second upstream budget or 1 MiB output limit.
+Repeat `--review-file` to apply the changed-symbol limit to an exact set of
+files. The resolver still indexes both revisions so a caller can be found in
+another file.
+Use `--review-policy-rev REF` to inherit `.traceignore` from another local
+commit. Trace passes the original PR merge base here for a follow-up review.
+Review evidence pairs exact and edited file moves by default. A paired symbol
+has a `file_move` entry with its evidence kind and overlap percentage. The
+base and head locations carry the old and new paths. Use
+`--detect-edited-renames=false` for unpaired review evidence or
+`--detect-renames` for exact file matching and symbol rename detection.
+
+The default analyzer type-checks in-repository Go calls from each commit's
+blobs and file inventory. It resolves statically known receiver methods,
+including promoted methods where the package inventory supports the result.
+It checks the host's Go build variant without cgo and limits retained Go source
+to 32 MiB per revision. It uses the root module and skips nested modules and
+vendor directories in the type pass. Missing package files and unmodeled
+dependency types can leave calls unresolved. `base_go_types` and
+`head_go_types` give the pass status, file and package counts, and type errors.
+The Tree-sitter build keeps its syntax-only Go call observations. All call
+counts describe the analyzed files and this resolver's static evidence.
+
 Add `--detect-renames` to pair unique exact-content source-file relocations with
 the same extension. SHA-256 is computed from the committed bytes already analyzed;
 both paths must be absent from the other tree, including as a directory or symlink.
@@ -306,10 +379,26 @@ retain both locations and use `file_moved`; ambiguous overloads remain explicit.
 Files without observed symbols can still appear in `file_renames`.
 
 Duplicate-content candidates appear in `rename_ambiguities` with matching counts,
-and their symbols keep ordinary added/removed changes. Copies and edited moves
-are not paired. Different extensions are not paired even when their bytes match.
-This is content evidence of relocation, not proof of author intent or Git history.
-The option defaults off, retaining ordinary comparison classifications.
+and their symbols keep ordinary added/removed changes. Exact detection considers
+only deleted and added source files with the same extension. The option defaults
+off, retaining ordinary comparison classifications.
+
+Use `--detect-edited-renames` to include edited moves along with the exact and
+symbol matches. The additional pass compares same-extension text files whose old
+and new paths are absent from the opposite trees. It measures the shared byte
+fraction of trimmed, comment-masked lines against the larger file's analyzed
+lines. A move needs at least 70% overlap and four distinct shared lines of eight
+or more bytes totaling at least 128 bytes. Each side must be the other's best
+match by at least 10 percentage points. Competing matches and identical copies
+are recorded as ambiguities instead of pairing their symbols.
+
+The `edited_file_renames` report gives the status, both paths and committed
+hashes for each move, the similarity percentage, and ambiguities. The pass uses
+up to 512 candidate files, 16 MiB of source, 200,000 distinct lines across the
+files, and six million pairwise line lookups. If it reaches a budget, it
+reports `budget_exceeded` and keeps the exact results. With `--review-evidence`,
+`edited_rename_status` records whether the additional pass completed, and
+matched symbols keep both commit locations. Treat scores as content evidence.
 
 `--detect-renames` also pairs renamed symbols (`symbol_rename_detection`:
 `name_normalized_body`). Declarations with body extents (Go, the
@@ -324,7 +413,6 @@ becomes one `renamed` change and a `symbol_renames` entry with both locations,
 hashes, evidence, confidence, body similarity and signature match; identical
 bodies that could pair more than one way appear in `symbol_rename_ambiguities`
 and keep their changes. Above 250,000 candidate pairs only identical bodies are
-paired (`identical_body_only`). A name and kind present on both sides is the
-same symbol moved or edited and never takes part. This is evidence of a
-rename, not proof of intent. Similarity-based edited file moves and type-aware
-revision analysis remain open.
+paired (`identical_body_only`). A name and kind present on both sides is
+classified as the same symbol moved or edited. Broader type resolution and
+behavioral change analysis remain open.

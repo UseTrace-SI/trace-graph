@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	pathpkg "path"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/embed"
@@ -26,10 +28,11 @@ const (
 
 // SCIPReport summarizes an imported SCIP index.
 type SCIPReport struct {
-	Documents  int `json:"documents"`
-	Symbols    int `json:"symbols"`
-	Relations  int `json:"relations"`
-	Implements int `json:"implements"`
+	Documents  int  `json:"documents"`
+	Symbols    int  `json:"symbols"`
+	Relations  int  `json:"relations"`
+	Implements int  `json:"implements"`
+	Truncated  bool `json:"truncated,omitempty"`
 }
 
 type scipDoc struct {
@@ -65,7 +68,17 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	if err != nil {
 		return SCIPReport{}, err
 	}
-	info, err := os.Lstat(scipPath)
+	ignored, err := projectExclusions(root)
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	rootAnchor, err := os.OpenRoot(filepath.Dir(scipPath))
+	if err != nil {
+		return SCIPReport{}, fmt.Errorf("opening SCIP directory: %w", err)
+	}
+	defer rootAnchor.Close()
+	scipBase := filepath.Base(scipPath)
+	info, err := rootAnchor.Lstat(scipBase)
 	if err != nil {
 		return SCIPReport{}, fmt.Errorf("stat SCIP index: %w", err)
 	}
@@ -75,9 +88,14 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	if info.Size() > maxSCIPBytes {
 		return SCIPReport{}, fmt.Errorf("SCIP index exceeds 64 MiB limit")
 	}
-	f, err := os.Open(scipPath)
+	f, err := rootAnchor.OpenFile(scipBase, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return SCIPReport{}, fmt.Errorf("opening SCIP index: %w", err)
+	}
+	openedInfo, err := f.Stat()
+	if err != nil || !os.SameFile(info, openedInfo) {
+		f.Close()
+		return SCIPReport{}, fmt.Errorf("SCIP index changed while opening")
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxSCIPBytes+1))
 	f.Close()
@@ -101,7 +119,7 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	validDocs := make([]scipDoc, 0, len(docs))
 
 	for _, d := range docs {
-		rel, ok := cleanSCIPPath(d.path)
+		rel, ok := cleanSCIPPath(d.path, ignored)
 		if !ok {
 			continue
 		}
@@ -140,11 +158,18 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	}
 	defer tx.Rollback()
 
-	symStmt, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES(?,?,?,?,?,?,?,?)")
+	symStmt, err := tx.PrepareContext(ctx, `INSERT INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET repo=excluded.repo,file=excluded.file,name=excluded.name,kind=excluded.kind,line=excluded.line,signature=excluded.signature,terms=excluded.terms`)
 	if err != nil {
 		return SCIPReport{}, err
 	}
 	defer symStmt.Close()
+	scopeStmt, err := tx.PrepareContext(ctx, `INSERT INTO symbol_scopes(symbol_id,repo,namespace) VALUES(?,?,?)
+		ON CONFLICT(symbol_id) DO UPDATE SET repo=excluded.repo,namespace=excluded.namespace`)
+	if err != nil {
+		return SCIPReport{}, err
+	}
+	defer scopeStmt.Close()
 	embStmt, err := tx.PrepareContext(ctx, "INSERT OR REPLACE INTO symbol_embeddings(symbol_id,dim,vector) VALUES(?,?,?)")
 	if err != nil {
 		return SCIPReport{}, err
@@ -163,13 +188,26 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 
 	var report SCIPReport
 	report.Documents = len(validDocs)
+	scipKeys := make([]string, 0, len(defsBySCIP))
+	for k := range defsBySCIP {
+		scipKeys = append(scipKeys, k)
+	}
+	sort.Strings(scipKeys)
 	writtenSyms := map[string]bool{}
-	for _, entry := range defsBySCIP {
+	for _, k := range scipKeys {
+		entry := defsBySCIP[k]
 		if writtenSyms[entry.id] {
 			continue
 		}
+		if report.Symbols >= maxSCIPRecords {
+			report.Truncated = true
+			break
+		}
 		writtenSyms[entry.id] = true
 		if _, err := symStmt.ExecContext(ctx, entry.id, root, entry.file, entry.name, entry.kind, entry.line, entry.scipSym, ident.Terms(entry.name)); err != nil {
+			return SCIPReport{}, err
+		}
+		if _, err := scopeStmt.ExecContext(ctx, entry.id, root, pathpkg.Dir(entry.file)); err != nil {
 			return SCIPReport{}, err
 		}
 		vec := embed.Encode(embed.Embed(embed.SymbolText(entry.file, entry.name, entry.scipSym)))
@@ -184,11 +222,15 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 		if fromID == "" || toID == "" || fromID == toID {
 			return nil
 		}
+		if line < 1 {
+			line = 1
+		}
 		rid := scopedID(root, "scip:"+file+":"+strconv.Itoa(line)+":"+kind+":"+fromName+"->"+toName)
 		if writtenRels[rid] {
 			return nil
 		}
 		if len(writtenRels) >= maxSCIPRecords {
+			report.Truncated = true
 			return nil
 		}
 		writtenRels[rid] = true
@@ -235,10 +277,14 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 			}
 			// Attribute the reference to the nearest preceding definition in
 			// the same file (enclosing function/method/type).
+			line := occ.line
+			if line < 1 {
+				line = 1
+			}
 			var caller defEntry
 			found := false
 			for _, def := range fileDefs {
-				if def.line <= occ.line {
+				if def.line <= line {
 					caller = def
 					found = true
 				} else {
@@ -248,7 +294,7 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 			if !found {
 				continue
 			}
-			if err := addRel(caller.id, caller.name, target.id, target.name, "call", d.path, occ.line); err != nil {
+			if err := addRel(caller.id, caller.name, target.id, target.name, "call", d.path, line); err != nil {
 				return SCIPReport{}, err
 			}
 		}
@@ -266,7 +312,7 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	return report, nil
 }
 
-func cleanSCIPPath(raw string) (string, bool) {
+func cleanSCIPPath(raw string, ignored func(string) bool) (string, bool) {
 	if raw == "" || strings.ContainsRune(raw, 0) {
 		return "", false
 	}
@@ -274,7 +320,7 @@ func cleanSCIPPath(raw string) (string, bool) {
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "../") {
 		return "", false
 	}
-	if excludedSource(clean) {
+	if excludedSource(clean) || (ignored != nil && ignored(clean)) {
 		return "", false
 	}
 	return clean, true

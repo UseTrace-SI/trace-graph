@@ -8,26 +8,32 @@ import (
 	"strings"
 )
 
-// resolveLexical resolves the imports, calls, routes and type relationships
-// that lexical analyzers record, using only the generation's own files and
-// symbols. Module specifiers resolve to files of this repository (bare
-// package names, the standard library and anything ambiguous stay
-// unresolved). A call or reference resolves only to exactly one matching
-// declaration: a module-level declaration of the calling file, an explicitly
-// imported one, a member reached through an imported or same-file module or
-// type, or a statically bound member of the caller's own class.
-func resolveLexical(ctx context.Context, tx *sql.Tx, repo string) error {
-	r := &lexResolver{files: map[string]bool{}, suffixes: map[string][]string{}, names: map[string]map[string][]lexSymbol{}, ids: map[string]lexSymbol{}, bindings: map[string]map[string]lexBinding{}}
+func resolveLexical(ctx context.Context, tx *sql.Tx, repo string, aliases tsAliases) error {
 	rows, err := tx.QueryContext(ctx, "SELECT path FROM file_cache_v2 WHERE repo=?", repo)
 	if err != nil {
 		return err
 	}
+	var paths []string
 	for rows.Next() {
 		var path string
 		if err := rows.Scan(&path); err != nil {
 			rows.Close()
 			return err
 		}
+		paths = append(paths, path)
+	}
+	if err := closeRows(rows); err != nil {
+		return err
+	}
+	return resolveLexicalFiles(ctx, tx, repo, paths, aliases)
+}
+
+// resolveLexicalFiles resolves imports, calls, routes and type relationships
+// using just the indexed files and symbols supplied for one generation.
+// Bare package names without an explicit path mapping stay unresolved.
+func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []string, aliases tsAliases) error {
+	r := &lexResolver{files: map[string]bool{}, suffixes: map[string][]string{}, names: map[string]map[string][]lexSymbol{}, ids: map[string]lexSymbol{}, bindings: map[string]map[string]lexBinding{}, aliases: aliases}
+	for _, path := range paths {
 		r.files[path] = true
 		// A lookup path of one component matches by base name, a longer one
 		// by its last two components; index each file under both keys.
@@ -37,10 +43,7 @@ func resolveLexical(ctx context.Context, tx *sql.Tx, repo string) error {
 			r.suffixes[key] = append(r.suffixes[key], path)
 		}
 	}
-	if err := closeRows(rows); err != nil {
-		return err
-	}
-	rows, err = tx.QueryContext(ctx, `SELECT s.id,s.file,s.name,s.kind,s.line,scope.namespace FROM symbols s JOIN symbol_scopes scope ON scope.symbol_id=s.id WHERE s.repo=?`, repo)
+	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.file,s.name,s.kind,s.line,scope.namespace FROM symbols s JOIN symbol_scopes scope ON scope.symbol_id=s.id WHERE s.repo=?`, repo)
 	if err != nil {
 		return err
 	}
@@ -92,11 +95,28 @@ func resolveLexical(ctx context.Context, tx *sql.Tx, repo string) error {
 		target             any
 	}
 	var outcomes []outcome
-	// Every name an import binds in each file, before resolution: a module
-	// that both imports and declares a name binds it ambiguously.
+	// Collect exports and local bindings before resolving any import. An
+	// export-from statement forwards a public name without binding it locally.
 	r.bound = map[string]map[string]bool{}
+	r.reexports = map[string]map[string][]lexReexport{}
+	type honoRoute struct{ file, receiver, path, method string }
+	registeredRoutes := map[honoRoute]string{}
+	honoDrivers := map[string]string{}
 	for _, rel := range pending {
-		if fields := strings.Split(rel.hint, "\x1f"); fields[0] == "leximport" && len(fields) == 6 && fields[4] != "" && fields[5] != "inline" {
+		fields := strings.Split(rel.hint, "\x1f")
+		if fields[0] != "leximport" || len(fields) != 6 || fields[4] == "" {
+			continue
+		}
+		switch fields[5] {
+		case "reexport", "reexport-type":
+			if r.reexports[rel.file] == nil {
+				r.reexports[rel.file] = map[string][]lexReexport{}
+			}
+			name := fields[4]
+			link := lexReexport{specifier: fields[2], name: fields[3], typeOnly: fields[5] == "reexport-type"}
+			r.reexports[rel.file][name] = append(r.reexports[rel.file][name], link)
+		case "inline":
+		default:
 			if r.bound[rel.file] == nil {
 				r.bound[rel.file] = map[string]bool{}
 			}
@@ -115,7 +135,7 @@ func resolveLexical(ctx context.Context, tx *sql.Tx, repo string) error {
 			written = specifier
 		}
 		symbol, module := r.importTarget(lang, rel.file, specifier, imported, kind)
-		if local != "" && kind != "inline" {
+		if local != "" && kind != "inline" && kind != "reexport" && kind != "reexport-type" {
 			binding := r.importBinding(lang, rel.file, specifier, imported, kind, symbol, module)
 			if r.bindings[rel.file] == nil {
 				r.bindings[rel.file] = map[string]lexBinding{}
@@ -139,13 +159,30 @@ func resolveLexical(ctx context.Context, tx *sql.Tx, repo string) error {
 		lang := relationLanguage(rel.file)
 		target := ""
 		switch {
+		case fields[0] == "lexhonodriver" && len(fields) == 3:
+			if router, exists := honoDrivers[fields[1]]; exists && router != fields[2] {
+				honoDrivers[fields[1]] = ""
+			} else {
+				honoDrivers[fields[1]] = fields[2]
+			}
+			continue
 		case fields[0] == "lexcall" && len(fields) == 3:
 			target = r.resolveName(lang, rel.file, fields[1], rel.to, fields[2], false)
-		case fields[0] == "lexroute" && len(fields) == 4:
+		case fields[0] == "lexroute" && (len(fields) == 4 || len(fields) == 7):
 			if line, err := strconv.Atoi(fields[3]); err == nil && line > 0 {
 				target = r.symbolAt(rel.file, fields[2], line)
 			} else if fields[2] != "" {
 				target = r.resolveName(lang, rel.file, fields[1], fields[2], "", false)
+			}
+			if len(fields) == 7 && fields[5] != "" {
+				for _, method := range []string{"", fields[6]} {
+					key := honoRoute{rel.file, fields[4], fields[5], method}
+					if _, exists := registeredRoutes[key]; exists {
+						registeredRoutes[key] = "" // no unique registration
+					} else {
+						registeredRoutes[key] = target
+					}
+				}
 			}
 		case fields[0] == "lextype" && len(fields) == 2:
 			target = r.resolveName(lang, rel.file, fields[1], rel.to, "", true)
@@ -157,6 +194,38 @@ func resolveLexical(ctx context.Context, tx *sql.Tx, repo string) error {
 		} else {
 			outcomes = append(outcomes, outcome{rel.id, "", "unresolved", nil})
 		}
+	}
+	for _, rel := range pending {
+		fields := strings.Split(rel.hint, "\x1f")
+		if fields[0] != "lexhonotest" || len(fields) != 5 {
+			continue
+		}
+		driver := r.resolveName(relationLanguage(rel.file), rel.file, fields[1], fields[2], "", false)
+		if receiver := honoDrivers[driver]; receiver != "" {
+			method := fields[4]
+			key := honoRoute{r.ids[driver].file, receiver, fields[3], method}
+			target, specific := registeredRoutes[key]
+			if !specific && method == "HEAD" {
+				// Hono falls back to GET when no explicit HEAD route is registered.
+				key.method = "GET"
+				target, specific = registeredRoutes[key]
+			}
+			if method != "" {
+				key.method = "ALL"
+				fallback, all := registeredRoutes[key]
+				switch {
+				case specific && all:
+					target = "" // either registration may handle the request
+				case !specific:
+					target = fallback
+				}
+			}
+			if target != "" {
+				outcomes = append(outcomes, outcome{rel.id, "", "lexical", scopedID(repo, target)})
+				continue
+			}
+		}
+		outcomes = append(outcomes, outcome{rel.id, "", "unresolved", nil})
 	}
 	update, err := tx.PrepareContext(ctx, "UPDATE relation_targets SET to_id=?,resolution=? WHERE relation_id=?")
 	if err != nil {
@@ -197,6 +266,11 @@ type lexSymbol struct {
 
 type lexRelation struct{ id, file, to, hint string }
 
+type lexReexport struct {
+	specifier, name string
+	typeOnly        bool
+}
+
 // lexBinding is what a local import name lets calls resolve through: a
 // declaration, or a module file whose members it qualifies. A binding with
 // neither (a default export, module.exports, an unresolved name) resolves
@@ -211,12 +285,14 @@ type lexBinding struct {
 // lexResolver indexes files by their last two path components and symbols
 // by file, name and identity, so each lookup is proportional to its matches.
 type lexResolver struct {
-	files    map[string]bool
-	suffixes map[string][]string
-	names    map[string]map[string][]lexSymbol
-	ids      map[string]lexSymbol
-	bindings map[string]map[string]lexBinding
-	bound    map[string]map[string]bool // names each file's imports bind
+	files     map[string]bool
+	suffixes  map[string][]string
+	names     map[string]map[string][]lexSymbol
+	ids       map[string]lexSymbol
+	bindings  map[string]map[string]lexBinding
+	bound     map[string]map[string]bool // names each file's imports bind
+	reexports map[string]map[string][]lexReexport
+	aliases   tsAliases
 }
 
 func suffixKey(path string) string {
@@ -296,8 +372,11 @@ func (r *lexResolver) importTarget(lang, from, specifier, imported, kind string)
 	if module == "" || kind != "named" || imported == "" {
 		return "", module
 	}
+	if lang == "javascript" || lang == "typescript" {
+		return r.esExport(module, imported), module
+	}
 	if !r.bound[module][imported] {
-		if symbol := r.unique(module, imported, r.exportFilter(lang)); symbol != "" {
+		if symbol := r.unique(module, imported, moduleLevel); symbol != "" {
 			return symbol, module
 		}
 	}
@@ -308,13 +387,35 @@ func (r *lexResolver) importTarget(lang, from, specifier, imported, kind string)
 	return "", module
 }
 
-// exportFilter accepts the module-level declarations another module can
-// import by name.
-func (r *lexResolver) exportFilter(lang string) func(lexSymbol) bool {
-	if lang == "javascript" || lang == "typescript" {
-		return func(sym lexSymbol) bool { return moduleLevel(sym) && sym.exported }
+// esExport follows explicit named forwards to a declaration. The hop limit
+// bounds work even for cycles. Wildcards and default/namespace values have
+// no declaration in this model.
+func (r *lexResolver) esExport(module, name string) string {
+	const maxForwardHops = 16
+	for hops := 0; hops <= maxForwardHops && module != "" && name != "" && name != "default"; hops++ {
+		var direct string
+		for _, sym := range r.names[module][name] {
+			if !moduleLevel(sym) || !sym.exported {
+				continue
+			}
+			if direct != "" {
+				return ""
+			}
+			direct = sym.id
+		}
+		links := r.reexports[module][name]
+		if len(links) == 0 {
+			if !r.bound[module][name] {
+				return direct
+			}
+			return ""
+		}
+		if direct != "" || len(links) != 1 || links[0].typeOnly {
+			return ""
+		}
+		module, name = r.jsModule(module, links[0].specifier), links[0].name
 	}
-	return moduleLevel
+	return ""
 }
 
 // importBinding is what an import's local name refers to for calls.
@@ -324,8 +425,8 @@ func (r *lexResolver) importBinding(lang, from, specifier, imported, kind, symbo
 		return r.javaImport(specifier, imported, kind)
 	case symbol != "":
 		binding := lexBinding{symbol: symbol}
-		if r.ids[symbol].kind == "type" {
-			binding.module, binding.member = module, imported
+		if origin := r.ids[symbol]; origin.kind == "type" {
+			binding.module, binding.member = origin.file, origin.name
 		}
 		return binding
 	case kind == "named":
@@ -342,7 +443,7 @@ func (r *lexResolver) importBinding(lang, from, specifier, imported, kind, symbo
 	case kind == "mod":
 		return lexBinding{module: module}
 	}
-	// Default exports, module.exports values, re-exports and inline-module
+	// Default exports, module.exports values and inline-module
 	// paths bind values whose members are unknown.
 	return lexBinding{}
 }
@@ -378,11 +479,11 @@ func (r *lexResolver) resolveModule(lang, from, specifier, kind string) string {
 var jsSourceExts = []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}
 
 // jsModule resolves relative specifiers, including the TypeScript convention
-// of importing "./x.js" for the source "./x.ts". Bare specifiers name
-// packages outside the repository.
+// of importing "./x.js" for the source "./x.ts". Bare specifiers require a
+// mapping in the caller's TypeScript configuration.
 func (r *lexResolver) jsModule(from, specifier string) string {
 	if !strings.HasPrefix(specifier, "./") && !strings.HasPrefix(specifier, "../") {
-		return ""
+		return r.tsAliasModule(from, specifier)
 	}
 	base := pathpkg.Join(pathpkg.Dir(from), specifier)
 	if base == ".." || strings.HasPrefix(base, "../") {
@@ -596,8 +697,12 @@ func (r *lexResolver) resolveName(lang, file, qualifier, name, callerContainer s
 			return "" // also declared in this file
 		case binding.member != "":
 			return r.unique(binding.module, name, member(binding.member))
+		case binding.module != "" && binding.exportedOnly:
+			if id := r.esExport(binding.module, name); r.kindOf(id, kindOK) {
+				return id
+			}
 		case binding.module != "" && binding.symbol == "":
-			return r.unique(binding.module, name, func(sym lexSymbol) bool { return moduleDecl(sym) && (sym.exported || !binding.exportedOnly) })
+			return r.unique(binding.module, name, moduleDecl)
 		}
 		return ""
 	}

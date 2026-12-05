@@ -235,13 +235,15 @@ type lexImport struct {
 	specifier string // module as written: './x', 'a.b', 'crate::a', 'com.x'
 	imported  string // name taken from the module, "" for the module itself
 	local     string // local binding, "" when none
-	kind      string // named, default, namespace, require, module, reexport, mod or inline
+	kind      string // named, default, namespace, require, module, reexport, reexport-type, mod or inline
+	typeOnly  bool   // not a runtime binding in TypeScript
 }
 
 // lexRoute is one HTTP route registration.
 type lexRoute struct {
 	offset       int
 	method, path string
+	receiver     string
 	handler      string // "" for an inline handler
 	qualifier    string // object holding the handler, e.g. controllers
 	decorated    int    // Python: line of the decorated function, 0 otherwise
@@ -351,9 +353,11 @@ func jsImportClause(s *lexSource, start, i int, reexport bool) []lexImport {
 		return []lexImport{{offset: start, specifier: specifier, kind: "module"}}
 	}
 	var bindings []lexImport
+	typeOnly := false
 	if word, next := s.identAt(i); word == "type" {
 		if after, _ := s.identAt(next); after != "from" && after != "" || strings.HasPrefix(s.mask[s.skipSpace(next):], "{") || strings.HasPrefix(s.mask[s.skipSpace(next):], "*") {
 			i = next // TypeScript `import type ...`
+			typeOnly = true
 		}
 	}
 	for i < limit && i < len(s.mask) {
@@ -370,37 +374,32 @@ func jsImportClause(s *lexSource, start, i int, reexport bool) []lexImport {
 			kind := "namespace"
 			if reexport {
 				kind = "reexport"
+				if typeOnly {
+					kind = "reexport-type"
+				}
 			}
-			bindings = append(bindings, lexImport{offset: start, local: local, kind: kind})
+			bindings = append(bindings, lexImport{offset: start, local: local, kind: kind, typeOnly: typeOnly})
 		case strings.HasPrefix(s.mask[i:], "{"):
 			end := s.matching(i, lexStatementLimit)
 			if end < 0 {
 				return nil
 			}
 			for _, item := range strings.Split(s.mask[i+1:end-1], ",") {
-				fields := strings.Fields(item)
-				if len(fields) > 0 && fields[0] == "type" {
-					fields = fields[1:]
-				}
-				if len(fields) == 0 {
-					continue
-				}
-				name, local := fields[0], fields[0]
-				if len(fields) == 3 && fields[1] == "as" {
-					local = fields[2]
-				} else if len(fields) != 1 {
+				name, local, typed := jsNamedSpecifier(item)
+				if name == "" {
 					continue
 				}
 				kind := "named"
 				if reexport {
 					kind = "reexport"
+					if typeOnly || typed {
+						kind = "reexport-type"
+					}
 				}
 				if name == "default" && !reexport {
 					kind = "default"
 				}
-				if validLexIdent(name) && validLexIdent(local) {
-					bindings = append(bindings, lexImport{offset: start, imported: name, local: local, kind: kind})
-				}
+				bindings = append(bindings, lexImport{offset: start, imported: name, local: local, kind: kind, typeOnly: typeOnly || typed})
 			}
 			i = end
 		default:
@@ -421,11 +420,33 @@ func jsImportClause(s *lexSource, start, i int, reexport bool) []lexImport {
 			if reexport {
 				return nil
 			}
-			bindings = append(bindings, lexImport{offset: start, imported: "default", local: word, kind: "default"})
+			bindings = append(bindings, lexImport{offset: start, imported: "default", local: word, kind: "default", typeOnly: typeOnly})
 			i = next
 		}
 	}
 	return nil
+}
+
+// A specifier may use `type` as an identifier or as a TypeScript modifier.
+func jsNamedSpecifier(item string) (name, alias string, typeOnly bool) {
+	fields := strings.Fields(item)
+	if len(fields) == 0 {
+		return "", "", false
+	}
+	typeOnly = fields[0] == "type" && (len(fields) == 2 || len(fields) == 4)
+	if typeOnly {
+		fields = fields[1:]
+	}
+	name, alias = fields[0], fields[0]
+	if len(fields) == 3 && fields[1] == "as" {
+		alias = fields[2]
+	} else if len(fields) != 1 {
+		return "", "", false
+	}
+	if !validLexIdent(name) || !validLexIdent(alias) {
+		return "", "", false
+	}
+	return name, alias, typeOnly
 }
 
 func pyImports(s *lexSource) []lexImport {
@@ -659,7 +680,7 @@ func jsRoutes(s *lexSource) []lexRoute {
 		if len(args) < 2 || strings.TrimSpace(args[0]) != "" {
 			continue
 		}
-		route := lexRoute{offset: m[0], method: strings.ToUpper(s.mask[m[4]:m[5]]), path: path}
+		route := lexRoute{offset: m[0], method: strings.ToUpper(s.mask[m[4]:m[5]]), path: path, receiver: s.mask[m[2]:m[3]]}
 		route.qualifier, route.handler = routeHandler(strings.TrimSpace(args[len(args)-1]), 1)
 		out = append(out, route)
 	}
@@ -847,7 +868,7 @@ func (s *lexSource) lineText(line int) string {
 // that contains an offset, or returns empty strings at module scope; local
 // (nil when unknown) reports a name bound by a function enclosing an offset.
 // A route handler bound that way is a parameter or local and never resolves.
-func writeLexRelations(lang, repo, rel string, s *lexSource, out *fileBatch, enclosing func(int) (string, string), local func(int, string) bool) {
+func writeLexRelations(lang, repo, rel string, s *lexSource, out *fileBatch, enclosing func(int) (string, string), local func(int, string) bool, hono func(lexRoute) bool) {
 	if lang == "" {
 		return
 	}
@@ -869,6 +890,9 @@ func writeLexRelations(lang, repo, rel string, s *lexSource, out *fileBatch, enc
 		}
 		id := rel + "#route:" + strconv.Itoa(line) + ":" + strconv.Itoa(column) + ":" + route.method
 		hint := strings.Join([]string{"lexroute", route.qualifier, route.handler, strconv.Itoa(route.decorated)}, "\x1f")
+		if hono != nil && hono(route) {
+			hint += "\x1f" + route.receiver + "\x1f" + routePathKey(route.path) + "\x1f" + route.method
+		}
 		if bound := route.qualifier; local != nil && route.decorated == 0 && route.handler != "" {
 			if bound == "" {
 				bound = route.handler

@@ -3,6 +3,7 @@
 package graph
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -144,6 +145,340 @@ func TestLexicalBodiesHashAndCrossFileResolutionFollowsEdits(t *testing.T) {
 	edit("export function format(", "export function render(")
 	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{"handle->format@10": lexEdge("")})
 	expectEdges(t, goEdges(t, db, root, "import"), map[string]goEdge{"src/app.ts->src/util.ts@1": {"module", ""}})
+}
+
+func TestLexicalCallsFollowNamedESReexports(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"src/leaf.ts": `export function load() {}
+export function remove() {}
+export class Store {
+  static open() {}
+}
+function hidden() {}
+export { hidden as exposed }
+export default function defaultNamed() {}
+`,
+		"src/barrel.ts": `export { load as read, Store as DataStore } from './leaf.js'
+export type { load as typeOnly } from './leaf.js'
+export { type load as alsoType } from './leaf.js'
+export { loop } from './cycle.js'
+export { read as conflict } from './other.js'
+export { load as conflict } from './leaf.js'
+function read() {}
+export function local() { read() }
+export { hidden, defaultNamed } from './leaf.js'
+`,
+		"src/other.ts": "export function read() {}\n",
+		"src/cycle.ts": "export { loop } from './barrel.js'\n",
+		"src/index.ts": "export { read as fetch, DataStore, typeOnly, alsoType, loop, conflict, hidden, defaultNamed }\n  from './barrel.js'\n",
+		"src/app.ts": `import { fetch as fetchData, DataStore, typeOnly, alsoType, loop, conflict, hidden, defaultNamed } from './index.js'
+import * as api from './index.js'
+export function run() {
+  fetchData()
+  api.fetch()
+  DataStore.open()
+  typeOnly()
+  alsoType()
+  loop()
+  conflict()
+  hidden()
+  defaultNamed()
+}
+`,
+	})
+	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{
+		"run->fetchData@4":     lexEdge("src/leaf.ts:load:1"),
+		"run->fetch@5":         lexEdge("src/leaf.ts:load:1"),
+		"run->open@6":          lexEdge("src/leaf.ts:open:4"),
+		"run->typeOnly@7":      lexEdge(""),
+		"run->alsoType@8":      lexEdge(""),
+		"run->loop@9":          lexEdge(""),
+		"run->conflict@10":     lexEdge(""),
+		"run->hidden@11":       lexEdge(""),
+		"run->defaultNamed@12": lexEdge(""),
+		"local->read@8":        lexEdge("src/barrel.ts:read:7"),
+	})
+	// Only the barrel changes, so both callers are resolved from cached observations.
+	revisionTestWrite(t, root, "src/barrel.ts", "export { remove as read } from './leaf.js'\n")
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{
+		"run->fetchData@4": lexEdge("src/leaf.ts:remove:2"),
+		"run->fetch@5":     lexEdge("src/leaf.ts:remove:2"),
+		"run->open@6":      lexEdge(""),
+	})
+	revisionTestWrite(t, root, ".traceignore", "src/leaf.ts\n")
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{"run->fetchData@4": lexEdge("")})
+}
+
+func TestLexicalTypeScriptAliasesFollowConfigWithoutReparsingSources(t *testing.T) {
+	const base = `{
+  "compilerOptions": {
+    /* Destination patterns are relative to the base URL. */
+    "baseUrl": "..",
+    "paths": {
+      "@trace/*": ["./wrong/*"],
+      "@trace/shared/*": ["./missing/*", "./src/*"],
+      "@trace/shared/rate": ["./src/rate.js"], // The TypeScript source wins.
+    },
+  },
+}`
+	db, root := goTypeFixture(t, map[string]string{
+		"tsconfig.json":        `{"compilerOptions":{"paths":{"@trace/*":["./wrong/*"]}}}`,
+		"configs/first.json":   `{"compilerOptions":{"paths":{"@trace/*":["./wrong/*"]}}}`,
+		"configs/project.json": base,
+		"app/tsconfig.json":    `{"extends":["../configs/first.json","../configs/project"]}`,
+		"app/caller.ts": `import { Rate } from '@trace/shared/rate'
+import { format } from '@trace/shared/text'
+export function price() {
+  return Rate() + format()
+}
+`,
+		"src/rate.ts":          "export function Rate() { return 10 }\n",
+		"src/rate.js":          "export function Rate() { return 90 }\n",
+		"src/text/index.ts":    "export function format() { return 20 }\n",
+		"next/text/index.ts":   "export function format() { return 30 }\n",
+		"wrong/shared/text.ts": "export function format() { return 99 }\n",
+	})
+	expect := func(rate, format string) {
+		t.Helper()
+		want := map[string]goEdge{"price->Rate@4": lexEdge(rate), "price->format@4": lexEdge(format)}
+		expectEdges(t, goEdges(t, db, root, "call"), want)
+	}
+	expect("src/rate.ts:Rate:1", "src/text/index.ts:format:1")
+	refreshConfig := func(file, content string) {
+		t.Helper()
+		revisionTestWrite(t, root, file, content)
+		report, err := AnalyzeRepoReport(context.Background(), root, db)
+		if err != nil || report.Analyzed != 0 {
+			t.Fatalf("config-only refresh reanalyzed sources: %+v %v", report, err)
+		}
+	}
+	refreshConfig("configs/project.json", strings.Replace(base, `"./src/*"`, `"./next/*"`, 1))
+	expect("src/rate.ts:Rate:1", "next/text/index.ts:format:1")
+	refreshConfig(".traceignore", "app/tsconfig.json\n")
+	expect("", "")
+	refreshConfig(".traceignore", "")
+	refreshConfig("app/tsconfig.json", `{"extends":"./tsconfig.json"}`)
+	expect("", "")
+}
+
+func TestLexicalTypeScriptAliasDoesNotSkipExcludedOrDeclarationShadows(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		".traceignore": "src/protected.ts\n",
+		"tsconfig.json": `{"compilerOptions":{"paths":{
+  "@trace/protected":["./src/protected","./src/fallback"],
+  "@trace/typed":["./src/typed.js","./src/fallback"],
+  "@trace/external":["../outside","./src/fallback"],
+  "@trace/ambig*":["./src/fallback"],
+  "@trace/ambig*x":["./src/fallback"]
+}}}`,
+		"caller.ts": `import { test as a } from '@trace/protected'
+import { test as b } from '@trace/typed'
+import { test as c } from '@trace/external'
+import { test as d } from '@trace/ambigx'
+export function run() {
+  a(); b(); c(); d();
+}
+`,
+		"src/protected.ts": "export function test() {}\n",
+		"src/typed.d.ts":   "export declare function test(): void;\n",
+		"src/typed.js":     "export function test() {}\n",
+		"src/fallback.ts":  "export function test() {}\n",
+	})
+	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{
+		"run->a@6": lexEdge(""), "run->b@6": lexEdge(""), "run->c@6": lexEdge(""), "run->d@6": lexEdge(""),
+	})
+}
+
+func TestHonoCandidateTestsMatchOnlyTheBoundRouterAndLiteralPath(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"src/worker.ts": `import { Hono as Router } from 'hono'
+import { primary, duplicate, other } from './handlers'
+const app = new Router()
+app.all('/api/example', guard(['GET'], (c) => primary(c)))
+app.get('/api/duplicate', duplicate)
+app.post('/api/duplicate', other)
+export async function serve(request: Request) { return app.fetch(request) }
+export async function unknown(request: Request) { return fetch(request) }
+`,
+		"src/second.ts": `import { Hono } from 'hono'
+import { other } from './handlers'
+const app = new Hono()
+app.get('/api/example', other)
+export function second(request: Request) { return app.fetch(request) }
+const prefixed = new Hono()
+  .basePath('/prefix')
+prefixed.get('/api/example', other)
+export function withPrefix(request: Request) { return prefixed.fetch(request) }
+`,
+		"src/handlers.ts": "export function primary() {}\nexport function duplicate() {}\nexport function other() {}\n",
+		"test/app.spec.ts": `import { test } from 'vitest'
+import { serve, unknown } from '../src/worker'
+import { second, withPrefix } from '../src/second'
+const origin = 'https://fixture.invalid'
+function request(env, path) { return serve(new Request(origin + path), env) }
+function rejectUnknown(path) { return unknown(new Request(origin + path)) }
+test('basic', () => request({}, '/api/example'))
+test('another router', () => second(new Request('https://fixture.invalid/api/example')))
+test('ambiguous path', () => request({}, '/api/duplicate'))
+test('unknown driver', () => rejectUnknown('/api/example'))
+test('dynamic path', (path) => request({}, path))
+test('query excluded', () => request({}, '/api/example?private=value'))
+test('shadowed helper', (request) => request({}, '/api/example'))
+test('unsupported prefixed router', () => withPrefix(new Request('https://fixture.invalid/api/example')))
+function returnASI(path) {
+  return
+  serve(new Request(origin + path))
+}
+test('return cannot forward', () => returnASI('/api/example'))
+`,
+	})
+	check := func(got map[string]goEdge, primary string) {
+		t.Helper()
+		var duplicate string
+		if primary != "" {
+			duplicate = "src/handlers.ts:duplicate:2"
+		}
+		want := map[string]goEdge{
+			"test->HTTP GET path match@7":  lexEdge(primary),
+			"test->HTTP GET path match@8":  lexEdge("src/handlers.ts:other:3"),
+			"test->HTTP GET path match@9":  lexEdge(duplicate),
+			"test->HTTP GET path match@10": lexEdge(""),
+			"test->HTTP GET path match@14": lexEdge(""),
+		}
+		if len(got) != len(want) {
+			t.Fatalf("unexpected HTTP path observations: %+v", got)
+		}
+		expectEdges(t, got, want)
+	}
+	check(goEdges(t, db, root, "route_test"), "src/handlers.ts:primary:1")
+	var rawURLs int
+	if err := db.QueryRow(`SELECT count(*) FROM relation_targets WHERE substr(hint,1,11)='lexhonotest' AND (instr(hint,'fixture.invalid')>0 OR instr(hint,'/api/')>0)`).Scan(&rawURLs); err != nil || rawURLs != 0 {
+		t.Fatalf("test URL leaked into route hint: %d, %v", rawURLs, err)
+	}
+	revisionTestWrite(t, root, ".traceignore", "src/worker.ts\n")
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	check(goEdges(t, db, root, "route_test"), "")
+}
+
+func TestHonoCandidateTestsResolveKnownRequestMethods(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"src/worker.ts": `import { Hono } from 'hono'
+import { read, write, patch } from './handlers'
+const app = new Hono()
+app.get('/shared', read)
+app.post('/shared', write)
+app.get('/get-only', read)
+app.patch('/patch-only', patch)
+app.get('/duplicate', read)
+app.get('/duplicate', write)
+app.all('/overlap', read)
+app.post('/overlap', write)
+app.all('/any', write)
+export function serve(request: Request) { return app.fetch(request) }
+`,
+		"src/handlers.ts": "export function read() {}\nexport function write() {}\nexport function patch() {}\n",
+		"test/app.spec.ts": `import { test } from 'vitest'
+import { serve } from '../src/worker'
+const origin = 'https://fixture.invalid'
+function post(path) { return serve(new Request(origin + path, { method: 'POST' })) }
+test('default method', () => serve(new Request('https://fixture.invalid/shared')))
+test('explicit method', () => serve(new Request('https://fixture.invalid/shared', { 'method': 'post' })))
+test('wrong method', () => post('/get-only'))
+test('HEAD dispatches through GET', () => serve(new Request('https://fixture.invalid/shared', { method: 'HEAD' })))
+test('duplicate registration', () => serve(new Request('https://fixture.invalid/duplicate')))
+test('overlapping all and post', () => post('/overlap'))
+test('method unknown', (options) => serve(new Request('https://fixture.invalid/get-only', options)))
+test('unknown and ambiguous', (options) => serve(new Request('https://fixture.invalid/shared', options)))
+test('forwarded constant', () => post('/any'))
+test('PATCH is case sensitive', () => serve(new Request('https://fixture.invalid/patch-only', { method: 'patch' })))
+test('headers-only options', () => serve(new Request('https://fixture.invalid/shared', { headers: { method: 'POST' } })))
+test('spread may override', (opts) => serve(new Request('https://fixture.invalid/shared', { method: 'POST', ...opts })))
+test('concatenation is unknown', (tail) => serve(new Request('https://fixture.invalid/shared', { method: 'POST' + tail })))
+test('normalization is ASCII', () => serve(new Request('https://fixture.invalid/shared', { method: 'poſt' })))
+`,
+	})
+	want := map[string]goEdge{
+		"test->HTTP GET path match@5":   lexEdge("src/handlers.ts:read:1"),
+		"test->HTTP POST path match@6":  lexEdge("src/handlers.ts:write:2"),
+		"test->HTTP POST path match@7":  lexEdge(""),
+		"test->HTTP HEAD path match@8":  lexEdge("src/handlers.ts:read:1"),
+		"test->HTTP GET path match@9":   lexEdge(""),
+		"test->HTTP POST path match@10": lexEdge(""),
+		"test->HTTP path match@11":      lexEdge("src/handlers.ts:read:1"),
+		"test->HTTP path match@12":      lexEdge(""),
+		"test->HTTP POST path match@13": lexEdge("src/handlers.ts:write:2"),
+		"test->HTTP GET path match@15":  lexEdge("src/handlers.ts:read:1"),
+		"test->HTTP path match@16":      lexEdge(""),
+		"test->HTTP path match@17":      lexEdge(""),
+	}
+	got := goEdges(t, db, root, "route_test")
+	if len(got) != len(want) {
+		t.Fatalf("unexpected HTTP route observations: %+v", got)
+	}
+	expectEdges(t, got, want)
+}
+
+func TestLexicalJSTestCallbacksResolveCallsInTheirOwnScope(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"src/core.ts":  "export function compute() { return 1 }\n",
+		"src/index.ts": "export { compute } from './core.js'\n",
+		"src/fixture.test.ts": `import { it as check, describe } from 'vitest'
+import * as runner from '@jest/globals'
+import type { test as ghost } from 'vitest'
+import { compute } from './index.js'
+describe('scope title', () => {
+  check('private title', () => {
+    compute()
+  })
+  check('shadowed function', (compute) => compute())
+})
+runner.test('function body', function () { compute() })
+runner.test('arrow body', () =>compute())
+runner.test.skip('skipped', () => compute())
+ghost('type only', () => compute())
+check('callback argument only', () => compute(), timeoutHelper())
+function timeoutHelper() { return 500 }
+function unrelated(check) {
+  check('local registration', () => compute())
+}
+describe('shadowed runner', () => {
+  const runner = makeRunner()
+  runner.test('local method', () => compute())
+})
+describe('local function', () => {
+  function compute() { return 2 }
+  check('uses the local function', () => compute())
+})
+`,
+		"src/node.spec.mjs": "import test from 'node:test'\nimport { compute } from './core.js'\ntest('node', async () => compute())\n",
+	})
+	calls := goEdges(t, db, root, "call")
+	expectEdges(t, calls, map[string]goEdge{
+		"it->compute@7":    lexEdge("src/core.ts:compute:1"),
+		"it->compute@9":    lexEdge(""),
+		"test->compute@11": lexEdge("src/core.ts:compute:1"),
+		"test->compute@12": lexEdge("src/core.ts:compute:1"),
+		"it->compute@15":   lexEdge("src/core.ts:compute:1"),
+		"it->compute@26":   lexEdge(""),
+		"test->compute@3":  lexEdge("src/core.ts:compute:1"),
+	})
+	for _, invalid := range []string{"test->compute@13", "test->compute@14", "it->timeoutHelper@15", "test->compute@22"} {
+		if _, ok := calls[invalid]; ok {
+			t.Errorf("unexpected test callback edge %s", invalid)
+		}
+	}
+	var names int
+	if err := db.QueryRow("SELECT count(*) FROM symbols WHERE repo=? AND kind='test' AND (name LIKE '%title%' OR signature LIKE '%title%')", root).Scan(&names); err != nil || names != 0 {
+		t.Fatalf("test titles in symbol metadata: %d, %v", names, err)
+	}
 }
 
 // A module-level binding that is reassigned holds whatever function was
@@ -419,5 +754,17 @@ func TestLexicalFunctionKeywordNeedsSeparator(t *testing.T) {
 	decls := lexDeclarations("typescript", newLexSource("typescript", src))
 	if len(decls) != 1 || decls[0].bodyStart < strings.Index(src, "wrong") {
 		t.Fatalf("overload implementation after functionh(): %+v", decls)
+	}
+}
+
+func TestLargeDescribeRetainsNestedTests(t *testing.T) {
+	padding := strings.Repeat("// padding line for large suite\n", 300) // > 9 KiB
+	db, root := goTypeFixture(t, map[string]string{
+		"src/core.ts":     "export function compute() { return 1 }\n",
+		"src/big.test.ts": "import { describe, it } from 'vitest'\nimport { compute } from './core'\ndescribe('large', () => {\n" + padding + "  it('calls core', () => compute())\n})\n",
+	})
+	calls := goEdges(t, db, root, "call")
+	if _, ok := calls["it->compute@304"]; !ok {
+		t.Fatalf("nested test inside >8 KiB describe block was dropped: %+v", calls)
 	}
 }

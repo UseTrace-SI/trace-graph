@@ -35,10 +35,13 @@ func TestVizCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	html := string(data)
-	for _, want := range []string{"cdn.jsdelivr.net/npm/d3", "id=\"search\"", "Reset zoom"} {
+	for _, want := range []string{"Content-Security-Policy", "id=\"search\"", "Reset zoom"} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("viz output missing %q", want)
 		}
+	}
+	if strings.Contains(html, "<script src=") || strings.Contains(html, "https://") || strings.Contains(html, "cdn.jsdelivr.net") {
+		t.Fatalf("viz output should not load external network resources")
 	}
 }
 

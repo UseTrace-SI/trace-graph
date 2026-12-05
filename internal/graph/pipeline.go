@@ -109,3 +109,13 @@ func (p *indexPipeline) drain(apply func(*indexJob) error) error {
 	p.queue = nil
 	return nil
 }
+
+// wait ensures all in-flight worker goroutines finish before returning on error.
+func (p *indexPipeline) wait() {
+	for _, job := range p.queue {
+		if job.done != nil {
+			<-job.done
+		}
+	}
+	p.queue = nil
+}

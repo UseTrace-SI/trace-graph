@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -269,8 +270,12 @@ type sourceVisitor func(rel string, file *os.File) error
 // directory are skipped (Git itself treats them as deleted). The open cannot
 // escape the root, does not block on a FIFO swapped in after the check, and
 // must yield the same regular file that was checked.
-func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor) error {
-	ignored, err := projectExclusions(root)
+func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, readConfigs func(tsAliasInventory, tsConfigReader) error) error {
+	policy, err := readProjectPolicy(root)
+	if err != nil {
+		return err
+	}
+	ignored, err := parseProjectExclusions(policy)
 	if err != nil {
 		return err
 	}
@@ -311,7 +316,7 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor) e
 				}
 				return nil
 			}
-			if entry.Type().IsRegular() {
+			if !entry.IsDir() {
 				if len(paths) >= 100000 {
 					return fmt.Errorf("repository exceeds 100000 source files")
 				}
@@ -346,12 +351,26 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor) e
 		realDirs[dir] = real
 		return real, nil
 	}
+	inventory := make(map[string]bool, len(paths))
 	for _, rel := range paths {
-		if rel == "" || excludedSource(rel) || ignored(rel) || !supportedFile(strings.ToLower(filepath.Ext(rel))) {
+		if rel == "" {
 			continue
 		}
 		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
 			return fmt.Errorf("source path is outside repository")
+		}
+		allowed := !excludedSource(rel) && !ignored(rel)
+		name := filepath.ToSlash(rel)
+		inventory[name] = allowed
+		if !allowed || !supportedFile(strings.ToLower(filepath.Ext(rel))) {
+			if isTSModuleFile(name) {
+				if real, err := realParent(filepath.Dir(rel)); err == nil && real {
+					if _, err := anchor.Lstat(rel); os.IsNotExist(err) {
+						delete(inventory, name) // Git still lists tracked deletions.
+					}
+				}
+			}
+			continue
 		}
 		if real, err := realParent(filepath.Dir(rel)); err != nil {
 			return err
@@ -363,6 +382,9 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor) e
 			return err
 		}
 		if file == nil {
+			if _, err := anchor.Lstat(rel); os.IsNotExist(err) {
+				delete(inventory, name)
+			}
 			continue
 		}
 		err = visit(rel, file)
@@ -374,7 +396,29 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor) e
 			return closeErr
 		}
 	}
-	return nil
+	return readConfigs(tsAliasInventory{files: inventory, excluded: ignored, policy: policy}, func(name string) ([]byte, bool, error) {
+		rel := filepath.FromSlash(name)
+		if real, err := realParent(filepath.Dir(rel)); err != nil || !real {
+			return nil, true, err
+		}
+		info, err := anchor.Lstat(rel)
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		if err != nil || !inventory[name] || !info.Mode().IsRegular() || info.Size() > maxTSConfigBytes {
+			return nil, true, err
+		}
+		file, err := openRegularSource(anchor, rel)
+		if err != nil || file == nil {
+			return nil, true, err
+		}
+		defer file.Close()
+		data, err := io.ReadAll(io.LimitReader(file, maxTSConfigBytes+1))
+		if len(data) > maxTSConfigBytes {
+			return nil, true, err
+		}
+		return data, true, err
+	})
 }
 
 // openRegularSource returns nil for a missing or non-regular path. A path that

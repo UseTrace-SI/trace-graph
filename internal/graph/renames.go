@@ -35,6 +35,9 @@ type RenameAmbiguity struct {
 // whole analyzed source set participates in uniqueness, including retained
 // identical copies. Excluded/non-regular sources never enter these groups.
 func ExactFileRenames(base, head RevisionStats) ([]FileRename, []RenameAmbiguity) {
+	if !hasMissingSource(base, head) || !hasMissingSource(head, base) {
+		return []FileRename{}, []RenameAmbiguity{}
+	}
 	group := func(sources []revisionSource) map[string][]revisionSource {
 		groups := map[string][]revisionSource{}
 		for _, source := range sources {
@@ -78,6 +81,15 @@ func ExactFileRenames(base, head RevisionStats) ([]FileRename, []RenameAmbiguity
 	return renames, ambiguous
 }
 
+func hasMissingSource(from, to RevisionStats) bool {
+	for _, source := range from.sources {
+		if !to.paths[source.file] {
+			return true
+		}
+	}
+	return false
+}
+
 // Symbol rename evidence. A declaration's shape is computed from the bytes a
 // revision analysis already holds: its comment-masked tokens with every
 // occurrence of its own name replaced, so a pure rename keeps the shape, and
@@ -105,8 +117,19 @@ func renameShapeLanguage(rel string) bool {
 
 // shapeLanguage selects the comment syntax used to mask a shape's source.
 func shapeLanguage(file string) string {
-	if strings.EqualFold(pathpkg.Ext(file), ".go") {
+	switch strings.ToLower(pathpkg.Ext(file)) {
+	case ".go":
 		return "go"
+	case ".c", ".h":
+		return "c"
+	case ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx":
+		return "cpp"
+	case ".cs":
+		return "csharp"
+	case ".rb":
+		return "ruby"
+	case ".sh", ".bash", ".zsh":
+		return "bash"
 	}
 	return relationLanguage(file)
 }

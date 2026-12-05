@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
@@ -131,26 +133,32 @@ func pairSymbolRenames(differences []symbolChange, base, head graph.RevisionStat
 	return paired, reports, ambiguous, checked
 }
 func compareCmd() *cobra.Command {
-	var base, head string
-	var detectRenames bool
+	var base, head, reviewPolicyRef string
+	var reviewFiles []string
+	var detectRenames, detectEditedRenames, reviewEvidence bool
 	cmd := &cobra.Command{Use: "compare --base REF [--head REF]", Short: "Compare symbols in two local Git commits without changing the checkout or index", SilenceUsage: true, SilenceErrors: true, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		if base == "" {
 			return fmt.Errorf("--base requires a local commit reference")
 		}
+		if len(reviewFiles) > 0 && !reviewEvidence {
+			return fmt.Errorf("--review-file requires --review-evidence")
+		}
+		if cmd.Flags().Changed("review-policy-rev") && (!reviewEvidence || reviewPolicyRef == "") {
+			return fmt.Errorf("--review-policy-rev requires --review-evidence and a local commit reference")
+		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 2*time.Minute)
 		defer cancel()
-		pair, err := graph.PrepareRevisionPair(ctx, repoPath, base, head)
+		pair, err := graph.PrepareRevisionPairWithPolicy(ctx, repoPath, base, head, reviewPolicyRef)
 		if err != nil {
 			return err
 		}
 		signatures := map[string]string{}
-		analyze := func(side string) ([]snapshotSymbol, graph.RevisionStats, error) {
-			db, err := store.Open(":memory:")
-			if err != nil {
-				return nil, graph.RevisionStats{}, err
-			}
-			defer db.Close()
-			stats, err := pair.Analyze(ctx, side, db)
+		indexRevision := pair.Analyze
+		if reviewEvidence {
+			indexRevision = pair.AnalyzeForReview
+		}
+		analyze := func(side string, db *sql.DB) ([]snapshotSymbol, graph.RevisionStats, error) {
+			stats, err := indexRevision(ctx, side, db)
 			if err != nil {
 				return nil, stats, err
 			}
@@ -160,28 +168,58 @@ func compareCmd() *cobra.Command {
 			}
 			return symbols, stats, err
 		}
-		previous, baseStats, err := analyze("base")
+		baseDB, err := store.Open(":memory:")
 		if err != nil {
 			return err
 		}
-		current, headStats, err := analyze("head")
+		if reviewEvidence {
+			defer baseDB.Close()
+		}
+		previous, baseStats, err := analyze("base", baseDB)
+		// The ordinary comparison only needs the symbol metadata once read.
+		if !reviewEvidence {
+			baseDB.Close()
+		}
+		if err != nil {
+			return err
+		}
+		headDB, err := store.Open(":memory:")
+		if err != nil {
+			return err
+		}
+		defer headDB.Close()
+		current, headStats, err := analyze("head", headDB)
 		if err != nil {
 			return err
 		}
 		renameMode := "disabled"
 		renames, ambiguous := []graph.FileRename{}, []graph.RenameAmbiguity{}
 		renamed := map[string]string{}
-		if detectRenames {
+		moveEvidence := map[string]revisionEvidenceMove{}
+		edited := graph.EditedFileRenameReport{}
+		reviewMoves := reviewEvidence && !cmd.Flags().Changed("detect-renames") && !cmd.Flags().Changed("detect-edited-renames")
+		if detectRenames || detectEditedRenames || reviewMoves {
 			renameMode = "unique_exact_content_same_extension"
 			renames, ambiguous = graph.ExactFileRenames(baseStats, headStats)
 			for _, rename := range renames {
 				renamed[rename.From] = rename.To
+				moveEvidence[rename.From] = revisionEvidenceMove{To: rename.To, Evidence: "exact", SimilarityPercent: 100}
+			}
+			if detectEditedRenames || reviewMoves {
+				edited, err = pair.EditedFileRenames(ctx, baseStats, headStats, renames)
+				if err != nil {
+					return err
+				}
+				for _, rename := range edited.Moves {
+					renamed[rename.From] = rename.To
+					moveEvidence[rename.From] = revisionEvidenceMove{To: rename.To, Evidence: "edited", SimilarityPercent: rename.SimilarityPercent}
+				}
 			}
 		}
 		differences := compareSymbolsWithRenames(previous, current, renamed)
 		symbolMode := "disabled"
 		symbolRenames, symbolAmbiguities := []symbolRenameReport{}, []symbolRenameAmbiguityReport{}
-		if detectRenames {
+		if detectRenames || detectEditedRenames {
 			var similarityChecked bool
 			differences, symbolRenames, symbolAmbiguities, similarityChecked = pairSymbolRenames(differences, baseStats, headStats, signatures)
 			symbolMode = "name_normalized_body"
@@ -189,13 +227,37 @@ func compareCmd() *cobra.Command {
 				symbolMode = "identical_body_only"
 			}
 		}
+		if reviewEvidence {
+			for i, file := range reviewFiles {
+				reviewFiles[i] = filepath.ToSlash(filepath.Clean(file))
+			}
+			if len(reviewFiles) > 0 {
+				selected := make(map[string]bool, len(reviewFiles))
+				for _, file := range reviewFiles {
+					selected[file] = true
+				}
+				inScope := func(symbol snapshotSymbol) bool { return selected[symbol.File] }
+				differences = slices.DeleteFunc(differences, func(change symbolChange) bool {
+					return !selected[change.File] && !slices.ContainsFunc(change.Before, inScope) && !slices.ContainsFunc(change.After, inScope)
+				})
+			}
+			callTargets, err := compareConfigCallTargets(ctx, pair, baseDB, headDB, baseStats, headStats, reviewFiles)
+			if err != nil {
+				return fmt.Errorf("comparing call targets after configuration changes: %w", err)
+			}
+			return writeRevisionEvidence(ctx, cmd.OutOrStdout(), pair, baseDB, headDB, baseStats, headStats, differences, moveEvidence, edited.Status, callTargets)
+		}
 		changes := make([]revisionChange, 0, len(differences))
 		for _, change := range differences {
 			changes = append(changes, revisionChange{Kind: change.Kind, File: change.File, Name: change.Name, Before: revisionSymbols(change.Before), After: revisionSymbols(change.After)})
 		}
 		// Buffer the bounded report so any failure emits no misleading partial JSON.
-		var output compareBuffer
-		if err := json.NewEncoder(&output).Encode(map[string]any{"protocol": 1, "repo": repoPath, "base_commit": pair.BaseCommit, "head_commit": pair.HeadCommit, "policy_hash": pair.PolicyHash, "exclusions": "current_and_both_commits", "analysis": graph.Capabilities(), "source_mode": "local_git_objects", "signatures": "sha256_only", "rename_detection": renameMode, "file_renames": renames, "rename_ambiguities": ambiguous, "symbol_rename_detection": symbolMode, "symbol_renames": symbolRenames, "symbol_rename_ambiguities": symbolAmbiguities, "base": baseStats, "head": headStats, "changes": changes}); err != nil {
+		output := compareBuffer{limit: 32 << 20}
+		report := map[string]any{"protocol": 1, "repo": repoPath, "base_commit": pair.BaseCommit, "head_commit": pair.HeadCommit, "policy_hash": pair.PolicyHash, "exclusions": "current_and_both_commits", "analysis": graph.Capabilities(), "source_mode": "local_git_objects", "signatures": "sha256_only", "rename_detection": renameMode, "file_renames": renames, "rename_ambiguities": ambiguous, "symbol_rename_detection": symbolMode, "symbol_renames": symbolRenames, "symbol_rename_ambiguities": symbolAmbiguities, "base": baseStats, "head": headStats, "changes": changes}
+		if detectEditedRenames {
+			report["edited_file_renames"] = edited
+		}
+		if err := json.NewEncoder(&output).Encode(report); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
@@ -207,14 +269,21 @@ func compareCmd() *cobra.Command {
 	cmd.Flags().StringVar(&base, "base", "", "base commit reference (required; resolved once)")
 	cmd.Flags().StringVar(&head, "head", "HEAD", "head commit reference (resolved once)")
 	cmd.Flags().BoolVar(&detectRenames, "detect-renames", false, "pair unique exact-content relocated files with the same extension, and renamed symbols by name-normalized body evidence")
+	cmd.Flags().BoolVar(&detectEditedRenames, "detect-edited-renames", false, "also pair moved source files with sufficient shared content and a unique mutual match")
+	cmd.Flags().BoolVar(&reviewEvidence, "review-evidence", false, "emit bounded symbol, caller path, and resolution evidence for a committed review")
+	cmd.Flags().StringArrayVar(&reviewFiles, "review-file", nil, "limit changed symbols in review evidence to this exact file (repeatable)")
+	cmd.Flags().StringVar(&reviewPolicyRef, "review-policy-rev", "", "also apply the committed .traceignore from this revision")
 	return cmd
 }
 
-type compareBuffer struct{ data []byte }
+type compareBuffer struct {
+	data  []byte
+	limit int
+}
 
 func (b *compareBuffer) Write(data []byte) (int, error) {
-	if len(data) > 32*1024*1024-len(b.data) {
-		return 0, fmt.Errorf("comparison report exceeds 32 MiB")
+	if len(data) > b.limit-len(b.data) {
+		return 0, fmt.Errorf("comparison report exceeds %d MiB", b.limit>>20)
 	}
 	b.data = append(b.data, data...)
 	return len(data), nil

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
@@ -36,8 +37,9 @@ func openReadIndex(file string) (*sql.DB, error) {
 
 type impactNode struct {
 	codeSymbol
-	Distance int    `json:"distance"`
-	Via      string `json:"via"`
+	Distance int      `json:"distance"`
+	Via      string   `json:"via"`
+	Path     []string `json:"path,omitempty"`
 }
 type impactReport struct {
 	Protocol         int            `json:"protocol"`
@@ -56,7 +58,7 @@ type impactReport struct {
 func transitiveImpactCmd() *cobra.Command {
 	var direction string
 	var depth, limit int
-	var jsonOutput, includeDispatch bool
+	var jsonOutput, includeDispatch, showPaths bool
 	cmd := &cobra.Command{Use: "impact <symbol-or-id>", Short: "Trace resolved callers or callees transitively", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if err := checkImpactRequest(args[0], direction, depth, limit); err != nil {
 			return err
@@ -72,12 +74,29 @@ func transitiveImpactCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		names := map[string]string{out.Symbol.ID: out.Symbol.Name}
+		if showPaths {
+			paths := map[string][]string{out.Symbol.ID: {out.Symbol.ID}}
+			for i := range out.Nodes {
+				node := &out.Nodes[i]
+				node.Path = append(append([]string{}, paths[node.Via]...), node.ID)
+				paths[node.ID] = node.Path
+				names[node.ID] = node.Name
+			}
+		}
 		if jsonOutput {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(out)
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "%s of %s (%s:%d), indexed %d:\n", direction, out.Symbol.Name, out.Symbol.File, out.Symbol.Line, out.IndexedAt)
 		for _, n := range out.Nodes {
 			fmt.Fprintf(cmd.OutOrStdout(), "  depth %d  %s:%d  %s [%s]\n", n.Distance, n.File, n.Line, n.Name, n.Kind)
+			if showPaths {
+				route := make([]string, len(n.Path))
+				for i, id := range n.Path {
+					route[i] = names[id]
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "    %s\n", strings.Join(route, " → "))
+			}
 		}
 		if out.DeadlineExceeded {
 			fmt.Fprintln(cmd.OutOrStdout(), "Partial result: two-second deadline reached; best-effort result.")
@@ -91,6 +110,7 @@ func transitiveImpactCmd() *cobra.Command {
 	cmd.Flags().IntVar(&limit, "limit", 200, "maximum returned symbols (1–1000)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "emit a protocol-1 JSON report")
 	cmd.Flags().BoolVar(&includeDispatch, "include-dispatch", false, "also follow interface dispatch edges to possible implementations")
+	cmd.Flags().BoolVar(&showPaths, "paths", false, "show the shortest traversal path to each result")
 	return cmd
 }
 
@@ -188,7 +208,11 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 		if out.IncludeDispatch {
 			kinds = "r.kind IN ('call','dispatch')"
 		}
-		q := `SELECT DISTINCT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM relation_targets t JOIN relations r ON r.id=t.relation_id JOIN symbols s ON ` + join + ` WHERE r.repo=? AND s.repo=? AND t.to_id IS NOT NULL AND ` + kinds + ` AND ` + filter + ` ORDER BY s.file,s.line,s.id LIMIT ?`
+		// Start from the current symbol's edges. Without a fixed join order,
+		// SQLite can scan every relation in the repository for each BFS node.
+		q := `SELECT DISTINCT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048)
+			FROM relation_targets t CROSS JOIN relations r ON r.id=t.relation_id CROSS JOIN symbols s ON ` + join +
+			` WHERE r.repo=? AND s.repo=? AND t.to_id IS NOT NULL AND ` + kinds + ` AND ` + filter + ` ORDER BY s.file,s.line,s.id LIMIT ?`
 		rows, err := tx.QueryContext(ctx, q, params...)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -296,7 +320,7 @@ func healthCmd() *cobra.Command {
 		report["file_warnings"] = warnings
 		// Indexes written before package-wide type checking have no pass record.
 		var detail string
-		if err := db.QueryRowContext(ctx, "SELECT detail FROM repo_resolution WHERE repo=?", repoPath).Scan(&detail); err == nil {
+		if err := db.QueryRowContext(ctx, "SELECT detail FROM repo_resolution WHERE repo=?", repoPath).Scan(&detail); err == nil && json.Valid([]byte(detail)) {
 			report["go_types"] = json.RawMessage(detail)
 		}
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(report)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -79,6 +80,10 @@ func TestTransitiveImpactIdentityCyclesLimitsAndIsolation(t *testing.T) {
 	got, err = run("--limit", "1")
 	if err != nil || len(got.Nodes) != 1 || !got.Truncated {
 		t.Fatalf("limit: %+v %v", got, err)
+	}
+	got, err = run("--direction", "callees", "--paths")
+	if err != nil || len(got.Nodes) != 2 || !slices.Equal(got.Nodes[1].Path, []string{repo + "A", repo + "B", repo + "C"}) {
+		t.Fatalf("shortest call chain: %+v %v", got, err)
 	}
 	for _, args := range [][]string{{"--depth", "0"}, {"--depth", "21"}, {"--limit", "0"}, {"--direction", "guess"}} {
 		if _, err = run(args...); err == nil {

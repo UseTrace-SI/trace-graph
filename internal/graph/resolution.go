@@ -1,5 +1,11 @@
 package graph
 
+import "strings"
+
+func goBuildFilename(name string) bool {
+	return strings.HasSuffix(name, ".go") && !strings.HasPrefix(name, "_") && !strings.HasPrefix(name, ".")
+}
+
 // goTypeSourceBudget bounds the Go source retained for package-wide type
 // checking during one index. A larger checkout keeps syntax evidence for
 // every Go call rather than risking the index deadline or memory. Tests
@@ -10,6 +16,13 @@ var goTypeSourceBudget = 32 << 20
 type goSource struct {
 	rel string
 	src []byte
+}
+
+type goTypeOptions struct {
+	// Revision analysis supplies its Git tree's inventory instead of listing
+	// the checkout. It only needs call targets for review.
+	unseenFiles func(dir string, seen map[string]bool) bool
+	reviewCalls bool
 }
 
 // goTypeStats describes the last package-wide Go type pass. It is stored

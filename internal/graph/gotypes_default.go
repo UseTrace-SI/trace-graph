@@ -85,7 +85,7 @@ type goDynamicCall struct {
 
 type goTypePass struct {
 	ctx        context.Context
-	root       string
+	options    goTypeOptions
 	incomplete map[*types.Package]bool
 	stop       time.Time
 	fset       *token.FileSet
@@ -105,7 +105,7 @@ type goTypePass struct {
 // unknown type keeps its syntax result instead of a guess. It also records
 // implements edges between module types and dispatch edges from interface
 // calls to module implementations.
-func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, sources []goSource, overBudget bool) (goTypeStats, error) {
+func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, sources []goSource, overBudget bool, options goTypeOptions) (goTypeStats, error) {
 	if overBudget {
 		return goTypeStats{Status: "skipped", Reason: "go_source_budget"}, nil
 	}
@@ -113,9 +113,14 @@ func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, source
 	if deadline, ok := ctx.Deadline(); ok && deadline.Add(-goTypeReserve).Before(stop) {
 		stop = deadline.Add(-goTypeReserve)
 	}
+	if options.unseenFiles == nil {
+		options.unseenFiles = func(dir string, seen map[string]bool) bool {
+			return unseenCheckoutGoFiles(repo, dir, seen)
+		}
+	}
 	pass := &goTypePass{
 		ctx:        ctx,
-		root:       repo,
+		options:    options,
 		incomplete: map[*types.Package]bool{},
 		stop:       stop,
 		fset:       token.NewFileSet(),
@@ -263,7 +268,7 @@ func (p *goTypePass) load(module string, sources []goSource) {
 				path = module + "/" + dir
 			}
 		}
-		incomplete := broken[dir] || p.unseenGoFiles(dir, delivered[dir])
+		incomplete := broken[dir] || p.options.unseenFiles(dir, delivered[dir])
 		if incomplete {
 			p.stats.IncompletePackages++
 		}
@@ -294,12 +299,12 @@ func (p *goTypePass) load(module string, sources []goSource) {
 	}
 }
 
-// unseenGoFiles reports Go files in a package directory that never reached
+// unseenCheckoutGoFiles reports Go files in a package directory that never reached
 // the pass: excluded by policy or .gitignore, symlinked or unreadable. Only
 // directory entry names are read. Such a file can declare a method that
 // shadows a promoted one, so the package's view is incomplete.
-func (p *goTypePass) unseenGoFiles(dir string, seen map[string]bool) bool {
-	anchor, err := os.OpenRoot(p.root)
+func unseenCheckoutGoFiles(root, dir string, seen map[string]bool) bool {
+	anchor, err := os.OpenRoot(root)
 	if err != nil {
 		return true
 	}
@@ -315,7 +320,7 @@ func (p *goTypePass) unseenGoFiles(dir string, seen map[string]bool) bool {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, "_") || strings.HasPrefix(name, ".") {
+		if entry.IsDir() || !goBuildFilename(name) {
 			continue
 		}
 		if !seen[name] {
@@ -453,6 +458,9 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 				relation := goRelationID(fromID, site.callee, at.Line, at.Column)
 				outcome, dynamic := p.classify(file, info, site)
 				p.record(relation, outcome)
+				if p.options.reviewCalls {
+					continue
+				}
 				if _, _, handler, ok := goRoute(site); ok {
 					handlerOutcome := goOutcome{kind: goExternal} // inline handler
 					if fun, _ := goCallee(handler); fun != nil {
@@ -903,6 +911,9 @@ func (p *goTypePass) apply(tx *sql.Tx, repo string) error {
 		case goDynamic:
 			resolution = "dynamic"
 		case goExternal:
+			if p.options.reviewCalls {
+				resolution = "builtin_or_conversion"
+			}
 		default:
 			continue
 		}
@@ -918,6 +929,9 @@ func (p *goTypePass) apply(tx *sql.Tx, repo string) error {
 				p.stats.DynamicCalls++
 			}
 		}
+	}
+	if p.options.reviewCalls {
+		return nil
 	}
 	insert := func(id, from, to, kind, file string, line int, fromID, toID, hint string) (bool, error) {
 		if !existing[fromID] || !existing[toID] {
