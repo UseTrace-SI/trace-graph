@@ -53,6 +53,8 @@ type impactReport struct {
 	Truncated        bool           `json:"truncated"`
 	DeadlineExceeded bool           `json:"deadline_exceeded"`
 	Analysis         graph.Analysis `json:"analysis"`
+	// Freshness is reported by the MCP server only.
+	Freshness *graph.Freshness `json:"freshness,omitempty"`
 }
 
 func transitiveImpactCmd() *cobra.Command {
