@@ -558,7 +558,7 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, rev
 			goFiles.retain(entry.file, data)
 		}
 		batch := writer.batch(entry.file)
-		if _, err := analyzeFile(p.root, entry.file, entry.file, data, batch); err != nil {
+		if _, err := analyzeContained(p.root, entry.file, entry.file, data, batch); err != nil {
 			return stats, err
 		}
 		if err := writer.flush(p.root, batch); err != nil {

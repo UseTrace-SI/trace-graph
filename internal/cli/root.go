@@ -37,8 +37,10 @@ Quick start:
   trace-graph impact AnalyzeRepo         transitive callers (--direction callees)
   trace-graph context --query "parse config" --semantic
   trace-graph mcp                        serve the same lookups to an MCP client`}
-	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
-	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root")
+	root.Version = buildVersion()
+	root.SetVersionTemplate("trace-graph {{.Version}}\n")
+	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default $TRACE_GRAPH_DB, else <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
+	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root (when omitted: the Git working-tree root containing the current directory)")
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
 		if cmd.Name() == "version" || cmd.Name() == "capabilities" || cmd.Name() == "agent-guide" {
 			return nil
@@ -52,12 +54,17 @@ Quick start:
 		if err != nil {
 			return err
 		}
+		// Without --repo, a run from a subdirectory uses the working-tree
+		// root, so every directory of a checkout shares one index. An
+		// explicit --repo is used as given and may select a subdirectory.
+		if !root.PersistentFlags().Changed("repo") {
+			repoPath = discoverRepoRoot(repoPath)
+		}
 		if !root.PersistentFlags().Changed("db") || dbPath == "" {
-			dbPath = filepath.Join(repoPath, ".trace-graph", "graph.db")
-			if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-				if _, err := os.Stat(filepath.Join(repoPath, ".trace", "trace.db")); err == nil {
-					dbPath = filepath.Join(repoPath, ".trace", "graph", "graph.db")
-				}
+			if env := os.Getenv(dbEnv); env != "" {
+				dbPath = env
+			} else {
+				dbPath = defaultDBPath(repoPath)
 			}
 		}
 		return nil
@@ -69,6 +76,7 @@ Quick start:
 	root.AddCommand(neighborsCmd())
 	root.AddCommand(transitiveImpactCmd())
 	root.AddCommand(healthCmd())
+	root.AddCommand(statusCmd())
 	root.AddCommand(snapshotCmd())
 	root.AddCommand(changesCmd())
 	root.AddCommand(compareCmd())
@@ -118,22 +126,18 @@ func Execute() error { return newRoot().Execute() }
 // openDB creates or migrates the index and therefore takes the SQLite writer.
 // Only commands that write a generation use it; lookups use readIndex so they
 // neither create an index nor wait behind an indexing transaction.
-func openDB() (*sql.DB, error) {
+func openDB() (*sql.DB, error) { return openWriteIndex(repoPath, dbPath) }
+
+func openWriteIndex(repo, file string) (*sql.DB, error) {
 	// The index holds source-derived symbols and signatures: keep a new
 	// database directory private to its owner.
-	if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
 		return nil, err
 	}
-	return store.Open(dbPath)
-}
-
-// Version is set by the coordinated Trace bundle build.
-var Version = "dev"
-
-func versionCmd() *cobra.Command {
-	return &cobra.Command{Use: "version", Short: "Print the coordinated bundle version", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, args []string) {
-		fmt.Fprintln(cmd.OutOrStdout(), "trace-graph "+Version)
-	}}
+	// Best effort: an index inside the checkout must not show up as an
+	// untracked file. Failing to record the exclusion never fails indexing.
+	_ = excludeIndexFromGit(context.Background(), repo, file)
+	return store.Open(file)
 }
 
 func analyzeCmd() *cobra.Command {
@@ -304,10 +308,10 @@ func capabilitiesCmd() *cobra.Command {
 		caps := graph.Capabilities()
 		report := map[string]any{
 			"protocol":          1,
-			"version":           Version,
+			"version":           buildVersion(),
 			"analyzer":          caps.Analyzer,
 			"analyzers":         []string{caps.Analyzer},
-			"analyzer_versions": []string{"inventory-v16", "treesitter-v10"},
+			"analyzer_versions": []string{"inventory-v17", "treesitter-v10"},
 			"languages":         caps.Languages,
 			"relationships":     caps.Relationships,
 			"limitations":       caps.Limitations,

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"sync"
 	"time"
 
+	"github.com/UseTrace-SI/trace-graph/internal/graph"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/spf13/cobra"
 )
@@ -16,6 +19,13 @@ import (
 var (
 	mcpToolTimeout     = 2 * time.Second
 	mcpCochangeTimeout = 10 * time.Second
+	// mcpFreshnessTimeout bounds the working-tree comparison reported with
+	// every result; a slower check reports freshness "unknown". Its result
+	// is reused for mcpFreshnessTTL.
+	mcpFreshnessTimeout = time.Second
+	mcpFreshnessTTL     = 2 * time.Second
+	// mcpRefreshTimeout is the default and maximum budget of one refresh.
+	mcpRefreshTimeout = 60 * time.Second
 )
 
 // maxMCPBytes bounds the encoded structured result of every tool. Lists are
@@ -23,21 +33,45 @@ var (
 const maxMCPBytes = 64 << 10
 
 func mcpCmd() *cobra.Command {
-	return &cobra.Command{Use: "mcp", Short: "Serve read-only code map tools over MCP (stdio)", Args: cobra.NoArgs, Long: `Serve the code map of --repo to an MCP client over stdin/stdout.
+	var autoRefresh bool
+	cmd := &cobra.Command{Use: "mcp", Short: "Serve code map tools over MCP (stdio)", Args: cobra.NoArgs, Long: `Serve the code map of --repo to an MCP client over stdin/stdout.
 
-Tools (all read-only, bounded and repository-scoped): graph_search,
+Lookup tools (read-only, bounded and repository-scoped): graph_search,
 graph_def, graph_neighbors, graph_impact, graph_context and graph_cochange.
-They read the last committed index generation and never create, migrate
-or refresh it; run "trace-graph refresh" to update it.`, RunE: func(cmd *cobra.Command, _ []string) error {
-		return newMCPServer(repoPath, dbPath).Run(cmd.Context(), &mcp.StdioTransport{})
+They read the last committed index generation and never create or migrate
+it. Every result carries "freshness": whether the index still matches the
+working tree (fresh, stale with changed/added/removed file counts,
+missing_index or unknown).
+
+graph_refresh updates the index incrementally (only changed files are
+analyzed again) within a time budget of at most 60 seconds. With
+--auto-refresh, a lookup that finds the index stale or missing refreshes
+it first.`, RunE: func(cmd *cobra.Command, _ []string) error {
+		return newMCPServerOptions(repoPath, dbPath, mcpOptions{autoRefresh: autoRefresh}).Run(cmd.Context(), newFilteredStdioTransport(os.Stdin, os.Stdout))
 	}}
+	cmd.Flags().BoolVar(&autoRefresh, "auto-refresh", false, "refresh a stale or missing index before answering a lookup")
+	return cmd
 }
 
-type mcpServer struct{ repo, db string }
+type mcpOptions struct{ autoRefresh bool }
+
+type mcpServer struct {
+	repo, db string
+	options  mcpOptions
+	// refreshing serializes refreshes from concurrent tool calls.
+	refreshing sync.Mutex
+	freshMu    sync.Mutex
+	fresh      graph.Freshness
+	freshAt    time.Time
+}
 
 func newMCPServer(repo, db string) *mcp.Server {
-	s := &mcpServer{repo: repo, db: db}
-	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: Version}, nil)
+	return newMCPServerOptions(repo, db, mcpOptions{})
+}
+
+func newMCPServerOptions(repo, db string, options mcpOptions) *mcp.Server {
+	s := &mcpServer{repo: repo, db: db, options: options}
+	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: buildVersion()}, nil)
 	readOnly := func(title string) *mcp.ToolAnnotations {
 		closed := false
 		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closed}
@@ -45,21 +79,112 @@ func newMCPServer(repo, db string) *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_search", Annotations: readOnly("Search symbols"), Description: "Find symbols (functions, methods, types, variables) in the indexed repository by name. " +
 		"Words match name prefixes and split identifier words: \"analyze\" finds AnalyzeRepo and analyzeFile, \"http\" finds parse_http_request; literal signature words also match. " +
 		"Results are ranked: exact name, then names starting with a word, then relevance. Optionally restrict to one repository-relative file. " +
-		"Returns up to limit symbols (1-50, default 20) with file, line, kind, signature and an ID usable with graph_neighbors and graph_impact."}, s.search)
+		"Returns up to limit symbols (1-50, default 20) with file, line, kind, signature and an ID usable with graph_neighbors and graph_impact."}, containTool("graph_search", s.search))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_def", Annotations: readOnly("Symbol definitions"), Description: "List every definition of an exact symbol name with its file, line, kind and signature (overloads and same-named symbols in different files are all listed). " +
-		"At most limit definitions (1-50, default 20)."}, s.def)
+		"At most limit definitions (1-50, default 20)."}, containTool("graph_def", s.def))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_neighbors", Annotations: readOnly("Direct callers"), Description: "Show the definitions of a symbol (exact name or ID) and its direct callers: call sites resolved to it and interface dispatch sites that may reach it. " +
 		"Unresolved calls are not guessed, so Tree-sitter builds (which do not resolve calls) list no callers. " +
-		"Each list holds at most limit entries (1-50, default 20). Use graph_impact for transitive callers or callees."}, s.neighbors)
+		"Each list holds at most limit entries (1-50, default 20). Use graph_impact for transitive callers or callees."}, containTool("graph_neighbors", s.neighbors))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_impact", Annotations: readOnly("Transitive impact"), Description: "Walk resolved call edges transitively from one symbol (exact name or ID; an ambiguous name is an error that asks for the ID). " +
 		"direction is callers (default: what breaks if it changes), callees (what it depends on) or both; depth 1-20 (default 3); limit 1-200 symbols (default 50); include_dispatch also follows interface dispatch to possible implementations. " +
-		"Unresolved and dynamic calls are never guessed. truncated or deadline_exceeded mark a partial, best-effort result."}, s.impact)
+		"Unresolved and dynamic calls are never guessed. truncated or deadline_exceeded mark a partial, best-effort result."}, containTool("graph_impact", s.impact))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_context", Annotations: readOnly("Code context"), Description: "Read bounded code context: ranked symbols matching query words (all symbols when query is empty), optionally within one repository-relative path, with up to 50 relationships (calls, imports, routes, implements) touching them. " +
 		"semantic reranks candidates by local hashed-word embeddings of names, signatures and paths (not a learned model). limit is 1-50 symbols (default 20). " +
-		"status is ready, missing_index or needs_refresh; indexed_at is the index time in Unix milliseconds."}, s.context)
+		"status is ready, missing_index or needs_refresh; indexed_at is the index time in Unix milliseconds."}, containTool("graph_context", s.context))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_cochange", Annotations: readOnly("Co-changing files"), Description: "List file pairs (sources and configuration such as YAML, JSON, Dockerfiles) that changed together in the same commits, most frequent first, from the last max_count commits of local Git history (1-1000, default 200). " +
-		"Pairs changed together fewer than twice are omitted. Returns at most limit pairs (1-50, default 20). Requires a Git checkout; never fetches."}, s.cochange)
+		"Pairs changed together fewer than twice are omitted. Returns at most limit pairs (1-50, default 20). Requires a Git checkout; never fetches."}, containTool("graph_cochange", s.cochange))
+	closed := false
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_refresh", Annotations: &mcp.ToolAnnotations{Title: "Refresh the index", ReadOnlyHint: false, DestructiveHint: &closed, IdempotentHint: true, OpenWorldHint: &closed}, Description: "Update the code map index from the working tree, creating it if needed. Only files whose content changed since the last index are analyzed again. " +
+		"max_seconds bounds the work (1-60, default 60); a refresh that does not finish in time changes nothing and returns an error. " +
+		"Call it when a result's freshness.state is stale or missing_index."}, containTool("graph_refresh", s.refresh))
 	return server
+}
+
+// freshness compares the index with the working tree, reusing a result
+// younger than mcpFreshnessTTL. A failed check reports state unknown.
+func (s *mcpServer) freshness(ctx context.Context) *graph.Freshness {
+	s.freshMu.Lock()
+	defer s.freshMu.Unlock()
+	if s.freshAt.IsZero() || time.Since(s.freshAt) >= mcpFreshnessTTL {
+		ctx, cancel := context.WithTimeout(ctx, mcpFreshnessTimeout)
+		defer cancel()
+		fresh, err := indexFreshness(ctx, s.repo, s.db)
+		if err != nil {
+			fresh = graph.Freshness{State: graph.FreshnessUnknown, Reason: err.Error(), Paths: []string{}, CheckedAt: time.Now().UnixMilli()}
+		}
+		s.fresh, s.freshAt = fresh, time.Now()
+	}
+	fresh := s.fresh
+	fresh.Paths = append([]string{}, s.fresh.Paths...)
+	return &fresh
+}
+
+func (s *mcpServer) forgetFreshness() {
+	s.freshMu.Lock()
+	s.freshAt = time.Time{}
+	s.freshMu.Unlock()
+}
+
+// prepare runs before a lookup: it reports freshness and, with
+// --auto-refresh, refreshes a stale or missing index first. A failed
+// automatic refresh leaves the index as it was and says why.
+func (s *mcpServer) prepare(ctx context.Context) *graph.Freshness {
+	fresh := s.freshness(ctx)
+	if !s.options.autoRefresh || (fresh.State != graph.FreshnessStale && fresh.State != graph.FreshnessMissing) {
+		return fresh
+	}
+	if _, err := s.runRefresh(ctx, mcpRefreshTimeout); err != nil {
+		fresh.Reason = "automatic refresh failed: " + err.Error()
+		return fresh
+	}
+	return s.freshness(ctx)
+}
+
+func (s *mcpServer) runRefresh(ctx context.Context, budget time.Duration) (graph.Report, error) {
+	s.refreshing.Lock()
+	defer s.refreshing.Unlock()
+	defer s.forgetFreshness()
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	db, err := openWriteIndex(s.repo, s.db)
+	if err != nil {
+		return graph.Report{}, err
+	}
+	defer db.Close()
+	return graph.AnalyzeRepoReport(ctx, s.repo, db)
+}
+
+type mcpRefreshInput struct {
+	MaxSeconds int `json:"max_seconds,omitempty" jsonschema:"time budget in seconds, 1-60 (default 60)"`
+}
+
+type mcpRefreshOutput struct {
+	Repo   string `json:"repo"`
+	Status string `json:"status"`
+	// Files counts the sources of the checkout, Read those whose stat key
+	// changed and Analyzed those whose content changed.
+	Files          int                 `json:"files"`
+	Read           int                 `json:"read"`
+	Analyzed       int                 `json:"analyzed"`
+	SymbolsUpdated int                 `json:"symbols_updated"`
+	FileWarnings   []graph.FileWarning `json:"file_warnings,omitempty"`
+	Freshness      *graph.Freshness    `json:"freshness,omitempty"`
+}
+
+func (s *mcpServer) refresh(ctx context.Context, _ *mcp.CallToolRequest, in mcpRefreshInput) (*mcp.CallToolResult, mcpRefreshOutput, error) {
+	budget := mcpRefreshTimeout
+	if in.MaxSeconds != 0 {
+		if in.MaxSeconds < 1 || in.MaxSeconds > 60 {
+			return nil, mcpRefreshOutput{}, fmt.Errorf("max_seconds must be 1-60")
+		}
+		budget = min(budget, time.Duration(in.MaxSeconds)*time.Second)
+	}
+	report, err := s.runRefresh(ctx, budget)
+	if err != nil {
+		return nil, mcpRefreshOutput{}, fmt.Errorf("index not updated: %w", err)
+	}
+	out := mcpRefreshOutput{Repo: s.repo, Status: "ready", Files: report.Files, Read: report.Read, Analyzed: report.Analyzed, SymbolsUpdated: report.Symbols, FileWarnings: report.Warnings, Freshness: s.freshness(ctx)}
+	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.FileWarnings, new(bool)) })
 }
 
 func mcpLimit(limit, fallback, maximum int) (int, error) {
@@ -93,9 +218,10 @@ type mcpSearchInput struct {
 }
 
 type mcpSymbolsOutput struct {
-	Repo      string       `json:"repo"`
-	Symbols   []codeSymbol `json:"symbols"`
-	Truncated bool         `json:"truncated"`
+	Repo      string           `json:"repo"`
+	Symbols   []codeSymbol     `json:"symbols"`
+	Truncated bool             `json:"truncated"`
+	Freshness *graph.Freshness `json:"freshness,omitempty"`
 }
 
 func (s *mcpServer) search(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, mcpSymbolsOutput, error) {
@@ -110,6 +236,7 @@ func (s *mcpServer) search(ctx context.Context, _ *mcp.CallToolRequest, in mcpSe
 	if err != nil {
 		return nil, mcpSymbolsOutput{}, err
 	}
+	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
 	db, err := openReadIndex(s.db)
@@ -124,7 +251,7 @@ func (s *mcpServer) search(ctx context.Context, _ *mcp.CallToolRequest, in mcpSe
 	if !ok {
 		return nil, mcpSymbolsOutput{}, fmt.Errorf("query has no words to search for")
 	}
-	out := mcpSymbolsOutput{Repo: s.repo, Symbols: publicSymbols(symbols)}
+	out := mcpSymbolsOutput{Repo: s.repo, Symbols: publicSymbols(symbols), Freshness: fresh}
 	if len(out.Symbols) > limit {
 		out.Symbols, out.Truncated = out.Symbols[:limit], true
 	}
@@ -144,6 +271,7 @@ func (s *mcpServer) def(ctx context.Context, _ *mcp.CallToolRequest, in mcpNameI
 	if in.Name == "" || len(in.Name) > 4096 {
 		return nil, mcpSymbolsOutput{}, fmt.Errorf("name must be 1-4096 bytes")
 	}
+	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
 	db, err := openReadIndex(s.db)
@@ -155,7 +283,7 @@ func (s *mcpServer) def(ctx context.Context, _ *mcp.CallToolRequest, in mcpNameI
 	if err != nil {
 		return nil, mcpSymbolsOutput{}, err
 	}
-	out := mcpSymbolsOutput{Repo: s.repo, Symbols: defs}
+	out := mcpSymbolsOutput{Repo: s.repo, Symbols: defs, Freshness: fresh}
 	if len(out.Symbols) > limit {
 		out.Symbols, out.Truncated = out.Symbols[:limit], true
 	}
@@ -170,7 +298,8 @@ type mcpSymbolInput struct {
 type mcpNeighborsOutput struct {
 	Repo string `json:"repo"`
 	neighborsResult
-	Truncated bool `json:"truncated"`
+	Truncated bool             `json:"truncated"`
+	Freshness *graph.Freshness `json:"freshness,omitempty"`
 }
 
 func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mcpSymbolInput) (*mcp.CallToolResult, mcpNeighborsOutput, error) {
@@ -181,6 +310,7 @@ func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mc
 	if in.Symbol == "" || len(in.Symbol) > 4096 {
 		return nil, mcpNeighborsOutput{}, fmt.Errorf("symbol must be 1-4096 bytes")
 	}
+	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
 	db, err := openReadIndex(s.db)
@@ -192,7 +322,7 @@ func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mc
 	if err != nil {
 		return nil, mcpNeighborsOutput{}, err
 	}
-	out := mcpNeighborsOutput{Repo: s.repo, neighborsResult: result}
+	out := mcpNeighborsOutput{Repo: s.repo, neighborsResult: result, Freshness: fresh}
 	if len(out.Definitions) > limit {
 		out.Definitions, out.Truncated = out.Definitions[:limit], true
 	}
@@ -226,6 +356,7 @@ func (s *mcpServer) impact(ctx context.Context, _ *mcp.CallToolRequest, in mcpIm
 	if err := checkImpactRequest(in.Symbol, in.Direction, in.Depth, limit); err != nil {
 		return nil, impactReport{}, err
 	}
+	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
 	db, err := openReadIndex(s.db)
@@ -237,6 +368,7 @@ func (s *mcpServer) impact(ctx context.Context, _ *mcp.CallToolRequest, in mcpIm
 	if err != nil {
 		return nil, impactReport{}, err
 	}
+	out.Freshness = fresh
 	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Nodes, &out.Truncated) })
 }
 
@@ -252,12 +384,14 @@ func (s *mcpServer) context(ctx context.Context, _ *mcp.CallToolRequest, in mcpC
 	if err != nil {
 		return nil, codeContext{}, err
 	}
+	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
 	out, err := codeContextFor(ctx, s.db, s.repo, in.Path, in.Query, limit, in.Semantic)
 	if err != nil {
 		return nil, codeContext{}, err
 	}
+	out.Freshness = fresh
 	return nil, out, fitMCP(&out, func() bool {
 		return dropLast(&out.Relations, &out.Truncated) || dropLast(&out.Symbols, &out.Truncated)
 	})
@@ -269,10 +403,11 @@ type mcpCochangeInput struct {
 }
 
 type mcpCochangeOutput struct {
-	Repo      string         `json:"repo"`
-	Commits   int            `json:"commits_scanned_max"`
-	Pairs     []cochangePair `json:"pairs"`
-	Truncated bool           `json:"truncated"`
+	Repo      string           `json:"repo"`
+	Commits   int              `json:"commits_scanned_max"`
+	Pairs     []cochangePair   `json:"pairs"`
+	Truncated bool             `json:"truncated"`
+	Freshness *graph.Freshness `json:"freshness,omitempty"`
 }
 
 func (s *mcpServer) cochange(ctx context.Context, _ *mcp.CallToolRequest, in mcpCochangeInput) (*mcp.CallToolResult, mcpCochangeOutput, error) {
@@ -283,13 +418,14 @@ func (s *mcpServer) cochange(ctx context.Context, _ *mcp.CallToolRequest, in mcp
 	if in.MaxCount == 0 {
 		in.MaxCount = 200
 	}
+	fresh := s.freshness(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpCochangeTimeout)
 	defer cancel()
 	pairs, err := cochangePairs(ctx, s.repo, in.MaxCount, 100000, 8<<20)
 	if err != nil {
 		return nil, mcpCochangeOutput{}, err
 	}
-	out := mcpCochangeOutput{Repo: s.repo, Commits: in.MaxCount, Pairs: pairs}
+	out := mcpCochangeOutput{Repo: s.repo, Commits: in.MaxCount, Pairs: pairs, Freshness: fresh}
 	if len(out.Pairs) > limit {
 		out.Pairs, out.Truncated = out.Pairs[:limit], true
 	}

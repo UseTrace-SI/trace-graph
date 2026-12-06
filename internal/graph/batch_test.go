@@ -105,7 +105,7 @@ func TestFileBatchDropsLaterCollidingDeclaration(t *testing.T) {
 	if got := strings.Join(kept, " "); got != want {
 		t.Fatalf("kept %s\nwant %s", got, want)
 	}
-	if w := b.collisionWarning(); !strings.Contains(w, "f.go:A:1") || !strings.Contains(w, "dropped 1") {
+	if w := b.warning(); !strings.Contains(w, "f.go:A:1") || !strings.Contains(w, "dropped 1") {
 		t.Fatalf("warning: %s", w)
 	}
 }

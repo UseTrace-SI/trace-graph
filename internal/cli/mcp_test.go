@@ -89,12 +89,19 @@ func TestMCPToolsAreReadOnlyAndAnswerFromTheIndex(t *testing.T) {
 	var names []string
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
+		if tool.Name == "graph_refresh" {
+			// The only writer: it updates the index and nothing else.
+			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
+				t.Fatalf("graph_refresh annotations: %+v", tool.Annotations)
+			}
+			continue
+		}
 		if tool.Annotations == nil || !tool.Annotations.ReadOnlyHint || tool.Description == "" {
 			t.Fatalf("%s is not described as read-only: %+v", tool.Name, tool.Annotations)
 		}
 	}
 	sort.Strings(names)
-	if got := strings.Join(names, ","); got != "graph_cochange,graph_context,graph_def,graph_impact,graph_neighbors,graph_search" {
+	if got := strings.Join(names, ","); got != "graph_cochange,graph_context,graph_def,graph_impact,graph_neighbors,graph_refresh,graph_search" {
 		t.Fatalf("tools: %s", got)
 	}
 

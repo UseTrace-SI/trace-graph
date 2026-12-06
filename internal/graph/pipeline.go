@@ -35,7 +35,43 @@ func (j *indexJob) analyze(root string, w *indexWriter, digestPrefix string) {
 		return
 	}
 	j.batch = w.batch(j.rel)
-	j.count, j.err = analyzeFile(root, j.rel, j.path, j.src, j.batch)
+	j.count, j.err = analyzeContained(root, j.rel, j.path, j.src, j.batch)
+	if failure, ok := j.err.(*analyzerPanic); ok {
+		// One file that crashes an analyzer must not take down the index:
+		// it is stored without observations and with a file warning (like
+		// a collision), and analyzed again once its content changes.
+		j.batch = w.batch(j.rel)
+		j.batch.failure = failure.Error() + "; the file's symbols and relationships are left out until its content changes"
+		j.count, j.err = 0, nil
+	}
+}
+
+// analyzerPanic is a panic raised while analyzing one source file.
+type analyzerPanic struct {
+	rel   string
+	value any
+}
+
+func (p *analyzerPanic) Error() string {
+	return fmt.Sprintf("analyzer panic in %s: %v", p.rel, p.value)
+}
+
+// analyzeHook runs before each contained analysis; tests use it to inject
+// failures.
+var analyzeHook func(rel string)
+
+// analyzeContained runs analyzeFile and turns a panic into *analyzerPanic,
+// so a parser bug triggered by one source never crashes the process.
+func analyzeContained(repo, rel, path string, src []byte, out *fileBatch) (n int, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			n, err = 0, &analyzerPanic{rel: rel, value: recovered}
+		}
+	}()
+	if analyzeHook != nil {
+		analyzeHook(rel)
+	}
+	return analyzeFile(repo, rel, path, src, out)
 }
 
 // indexPipeline runs jobs on a bounded worker pool and hands them back in

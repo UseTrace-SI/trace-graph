@@ -44,6 +44,9 @@ type codeContext struct {
 	Analysis  graph.Analysis `json:"analysis"`
 	// Truncated marks a result shortened to fit an output bound.
 	Truncated bool `json:"truncated,omitempty"`
+	// Freshness is reported by the MCP server only; the CLI protocol-1
+	// status values stay ready, missing_index and needs_refresh.
+	Freshness *graph.Freshness `json:"freshness,omitempty"`
 }
 
 type codeSymbol struct {
