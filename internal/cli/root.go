@@ -39,8 +39,8 @@ Quick start:
   trace-graph mcp                        serve the same lookups to an MCP client`}
 	root.Version = buildVersion()
 	root.SetVersionTemplate("trace-graph {{.Version}}\n")
-	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
-	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root")
+	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default $TRACE_GRAPH_DB, else <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
+	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root (when omitted: the Git working-tree root containing the current directory)")
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
 		if cmd.Name() == "version" || cmd.Name() == "capabilities" || cmd.Name() == "agent-guide" {
 			return nil
@@ -54,12 +54,17 @@ Quick start:
 		if err != nil {
 			return err
 		}
+		// Without --repo, a run from a subdirectory uses the working-tree
+		// root, so every directory of a checkout shares one index. An
+		// explicit --repo is used as given and may select a subdirectory.
+		if !root.PersistentFlags().Changed("repo") {
+			repoPath = discoverRepoRoot(repoPath)
+		}
 		if !root.PersistentFlags().Changed("db") || dbPath == "" {
-			dbPath = filepath.Join(repoPath, ".trace-graph", "graph.db")
-			if _, err := os.Stat(dbPath); os.IsNotExist(err) {
-				if _, err := os.Stat(filepath.Join(repoPath, ".trace", "trace.db")); err == nil {
-					dbPath = filepath.Join(repoPath, ".trace", "graph", "graph.db")
-				}
+			if env := os.Getenv(dbEnv); env != "" {
+				dbPath = env
+			} else {
+				dbPath = defaultDBPath(repoPath)
 			}
 		}
 		return nil
@@ -126,6 +131,9 @@ func openDB() (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
 		return nil, err
 	}
+	// Best effort: an index inside the checkout must not show up as an
+	// untracked file. Failing to record the exclusion never fails indexing.
+	_ = excludeIndexFromGit(context.Background(), repoPath, dbPath)
 	return store.Open(dbPath)
 }
 
