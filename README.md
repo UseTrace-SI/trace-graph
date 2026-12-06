@@ -20,8 +20,9 @@ on its own in any directory of source code. Licensed under
 
 - **Bounded answers.** Lookups read a committed index instead of scanning the
   tree. The agent-facing ones (the MCP tools, `context`, `impact`) have a
-  deadline and a size limit, and report `truncated` instead of flooding an
-  agent's context.
+  deadline and a size limit, so they cannot flood an agent's context. Most of
+  them set `truncated` when a result was cut; `context` is capped without
+  saying so (see [agents](docs/agents.md#working-rules-that-hold-up)).
 - **Evidence, not guesses.** Every relationship carries how it was resolved:
   `typed` (Go type checker), `lexical` (syntax evidence), `scip` (imported
   from a compiler index), `module`, `dynamic` or `unresolved`. Unresolved and

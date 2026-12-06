@@ -20,7 +20,10 @@ trace-graph --repo /path/to/repo mcp
 - **Bounded.** Each call has a two-second deadline (ten seconds for
   `graph_cochange`) and returns at most 64 KiB of structured JSON. Beyond
   that, trailing entries are dropped and the result carries
-  `truncated: true`.
+  `truncated: true`. `graph_search`, `graph_def`, `graph_neighbors`,
+  `graph_impact` and `graph_cochange` also set `truncated` when their own
+  `limit` cut the list; `graph_context` does not (see
+  [results](#results)).
 - **Local.** The server makes no network connection. The only program it
   runs is `git`, for `graph_cochange`.
 
@@ -111,7 +114,10 @@ Results are returned as structured content. Shapes, shortened:
 `graph_context` returns `protocol`, `repo`, `status`, `indexed_at`,
 `symbols`, `relations` and `analysis`;
 each relation has `kind`, `resolution`, `file`, `line`, `from_symbol`,
-`from_symbol_id`, `to_symbol` and, when resolved, `to_symbol_id`.
+`from_symbol_id`, `to_symbol` and, when resolved, `to_symbol_id`. Unlike the
+other tools it does not report its own caps: it returns at most `limit`
+symbols and at most 50 relations without a flag, and `truncated` appears
+only when the 64 KiB bound dropped entries.
 
 `graph_cochange`:
 

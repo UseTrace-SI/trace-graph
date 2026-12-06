@@ -217,7 +217,9 @@ trace-graph context [--path FILE] [--query WORDS] [--limit N] [--semantic]
 ```
 
 Bounded, read-only protocol-1 JSON for agents and for the Trace CLI: symbols,
-plus up to 50 relationships that start or end at those symbols.
+plus up to 50 relationships that start or end at those symbols. Both caps
+are silent: the output has no `truncated` field, so an answer with exactly
+`--limit` symbols or exactly 50 relationships may be incomplete.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
