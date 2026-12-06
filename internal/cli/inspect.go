@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"go/token"
 	"io"
 	"path/filepath"
 	"regexp"
@@ -54,7 +55,9 @@ type tracePathReport struct {
 type deadCodeReport struct {
 	Protocol int          `json:"protocol"`
 	Repo     string       `json:"repo"`
-	Symbols  []codeSymbol `json:"symbols"`
+	Symbols  []deadSymbol `json:"symbols"`
+	// LowConfidenceOmitted counts low-confidence results left out without --all.
+	LowConfidenceOmitted int `json:"low_confidence_omitted"`
 }
 
 type boundaryInfo struct {
@@ -511,9 +514,33 @@ func resolveSymbol(ctx context.Context, db *sql.DB, repo, selector string) (code
 
 // ---------- inspect dead-code ----------
 
+// deadSymbol is a function or method nothing in the index calls, dispatches
+// to, references as a value or registers as a route handler.
+type deadSymbol struct {
+	codeSymbol
+	// Confidence is high when the index resolves every way the symbol
+	// could be used, and low when it may be used in ways the index does
+	// not see (interfaces outside the module, reflection, unresolved
+	// dynamic calls); Reason says which.
+	Confidence string `json:"confidence"`
+	Reason     string `json:"reason,omitempty"`
+}
+
 func inspectDeadCodeCmd() *cobra.Command {
-	var asJSON bool
-	cmd := &cobra.Command{Use: "dead-code", Short: "List symbols with no callers", RunE: func(cmd *cobra.Command, _ []string) error {
+	var asJSON, all bool
+	cmd := &cobra.Command{Use: "dead-code", Short: "List functions and methods with no callers or references", Long: `List functions and methods that nothing in the index calls, dispatches to,
+references as a value (callbacks, handlers, method values) or registers as
+a route handler.
+
+Entry points and tests (main, init, Test*, Benchmark*, Example*, Fuzz*,
+test files), exported Go functions of importable packages (their callers
+can live in other modules), cgo exports and //go:linkname targets are
+never reported, nor are languages whose calls this build does not record.
+
+Each result has a confidence: high when the index resolves every way the
+symbol could be used, low otherwise (for example an exported method that
+may satisfy an interface from a dependency). Only high-confidence results
+are listed unless --all is given.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
 		db, err := readIndex()
@@ -524,69 +551,140 @@ func inspectDeadCodeCmd() *cobra.Command {
 		if err := requireRepoState(ctx, db, repoPath); err != nil {
 			return err
 		}
-
-		incoming := map[string]bool{}
-		rows, err := db.QueryContext(ctx, `SELECT t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind IN ('call','dispatch') AND t.to_id IS NOT NULL`, repoPath)
+		report, err := deadCode(ctx, db, repoPath, all)
 		if err != nil {
 			return err
-		}
-		for rows.Next() {
-			var id string
-			if err := rows.Scan(&id); err != nil {
-				rows.Close()
-				return err
-			}
-			incoming[id] = true
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-
-		symRows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=? ORDER BY file,line,id", repoPath)
-		if err != nil {
-			return err
-		}
-		symbols := []codeSymbol{}
-		for symRows.Next() {
-			var s codeSymbol
-			if err := symRows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
-				symRows.Close()
-				return err
-			}
-			if incoming[s.ID] {
-				continue
-			}
-			if isEntryPointOrTest(s) {
-				continue
-			}
-			symbols = append(symbols, s)
-		}
-		if err := symRows.Err(); err != nil {
-			symRows.Close()
-			return err
-		}
-		symRows.Close()
-		publicSymbols(symbols)
-
-		report := deadCodeReport{Protocol: 1, Repo: repoPath, Symbols: symbols}
-		if report.Symbols == nil {
-			report.Symbols = []codeSymbol{}
 		}
 		if asJSON {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
 		}
 		for _, s := range report.Symbols {
+			if s.Confidence == "low" {
+				fmt.Fprintf(cmd.OutOrStdout(), "%s:%d  %s  %s  (low confidence: %s)\n", s.File, s.Line, s.Kind, s.Name, s.Reason)
+				continue
+			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s:%d  %s  %s\n", s.File, s.Line, s.Kind, s.Name)
 		}
 		if len(report.Symbols) == 0 {
 			fmt.Fprintln(cmd.OutOrStdout(), "no dead code")
 		}
+		if report.LowConfidenceOmitted > 0 {
+			fmt.Fprintf(cmd.OutOrStdout(), "%d low-confidence result(s) omitted; use --all to list them\n", report.LowConfidenceOmitted)
+		}
 		return nil
 	}}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON")
+	cmd.Flags().BoolVar(&all, "all", false, "also list low-confidence results")
 	return cmd
+}
+
+func deadCode(ctx context.Context, db *sql.DB, repo string, all bool) (deadCodeReport, error) {
+	report := deadCodeReport{Protocol: 1, Repo: repo, Symbols: []deadSymbol{}}
+	incoming := map[string]bool{}
+	rows, err := db.QueryContext(ctx, `SELECT t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind IN ('call','dispatch','reference','route') AND t.to_id IS NOT NULL`, repo)
+	if err != nil {
+		return report, err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return report, err
+		}
+		incoming[id] = true
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return report, err
+	}
+	// A partial Go type pass leaves some calls with syntax evidence only.
+	goTypesComplete := true
+	var complete int
+	if err := db.QueryRowContext(ctx, "SELECT complete FROM repo_resolution WHERE repo=?", repo).Scan(&complete); err == nil {
+		goTypesComplete = complete == 1
+	} else if err != sql.ErrNoRows {
+		return report, err
+	}
+
+	symRows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048),COALESCE(scope.namespace,''),COALESCE(receiver.receiver,'') FROM symbols s LEFT JOIN symbol_scopes scope ON scope.symbol_id=s.id LEFT JOIN symbol_receivers receiver ON receiver.symbol_id=s.id WHERE s.repo=? AND s.kind IN ('func','method') ORDER BY s.file,s.line,s.id", repo)
+	if err != nil {
+		return report, err
+	}
+	type candidate struct {
+		codeSymbol
+		namespace, key string
+	}
+	var candidates []candidate
+	// Declarations of one name in several files of a package are build
+	// variants (foo_linux.go, foo_other.go): calls resolve to none of them.
+	declarations := map[string]int{}
+	for symRows.Next() {
+		var c candidate
+		var receiver string
+		if err := symRows.Scan(&c.ID, &c.File, &c.Name, &c.Kind, &c.Line, &c.Signature, &c.namespace, &receiver); err != nil {
+			symRows.Close()
+			return report, err
+		}
+		c.key = c.namespace + "\x00" + c.Kind + "\x00" + receiver + "\x00" + c.Name
+		declarations[c.key]++
+		if !incoming[c.ID] && !isEntryPointOrTest(c.codeSymbol) {
+			candidates = append(candidates, c)
+		}
+	}
+	err = symRows.Err()
+	symRows.Close()
+	if err != nil {
+		return report, err
+	}
+	for _, c := range candidates {
+		confidence, reason, listed := deadCodeConfidence(c.codeSymbol, c.namespace, goTypesComplete)
+		if !listed {
+			continue
+		}
+		if confidence == "high" && declarations[c.key] > 1 {
+			confidence, reason = "low", "declared in several files of its package (build variants), so calls resolve to none of them"
+		}
+		if confidence == "low" && !all {
+			report.LowConfidenceOmitted++
+			continue
+		}
+		report.Symbols = append(report.Symbols, deadSymbol{codeSymbol: c.codeSymbol, Confidence: confidence, Reason: reason})
+	}
+	for i := range report.Symbols {
+		report.Symbols[i].ID = graph.UnscopedID(report.Symbols[i].ID)
+	}
+	return report, nil
+}
+
+// deadCodeConfidence classifies an uncalled function or method; listed is
+// false for symbols the index cannot judge at all and for public API.
+func deadCodeConfidence(s codeSymbol, namespace string, goTypesComplete bool) (confidence, reason string, listed bool) {
+	lang, ok := graph.FileLanguage(s.File)
+	if !ok || !lang.Calls {
+		return "", "", false // calls of this language are not recorded
+	}
+	switch lang.CallTargets {
+	case "none":
+		return "low", "this build does not resolve call targets", true
+	case "lexical":
+		return "low", "lexical call resolution does not see dynamic or framework calls", true
+	}
+	pkg := namespace
+	if i := strings.LastIndex(namespace, "|"); i >= 0 {
+		pkg = namespace[i+1:]
+	}
+	exported := token.IsExported(s.Name)
+	internal := strings.HasPrefix(s.File, "internal/") || strings.Contains(s.File, "/internal/")
+	switch {
+	case exported && s.Kind == "func" && pkg != "main" && !internal:
+		return "", "", false // public API of an importable package
+	case exported && s.Kind == "method":
+		return "low", "an exported method may satisfy an interface outside the module or be called by reflection", true
+	case !goTypesComplete:
+		return "low", "Go type checking was partial for this index", true
+	}
+	return "high", "", true
 }
 
 func isEntryPointOrTest(s codeSymbol) bool {

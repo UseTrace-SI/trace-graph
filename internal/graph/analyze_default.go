@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"go/types"
 	pathpkg "path"
 	"regexp"
 	"sort"
@@ -94,7 +95,7 @@ var symbolPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^\s*defn\s+([A-Za-z_][A-Za-z0-9_]*)`),
 }
 
-const analyzerVersion = "inventory-v16"
+const analyzerVersion = "inventory-v17"
 
 func supportedFile(ext string) bool { _, ok := langExts[ext]; return ok }
 
@@ -118,6 +119,9 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 	position := func(pos token.Pos) token.Position { return fset.PositionFor(pos, false) }
 	packageLevel := filePackageTypes(file)
 	imports := map[string]string{}
+	// aliases holds every import name, module-internal or not: a package
+	// name is never a function value.
+	aliases := map[string]bool{}
 	module := ""
 	if out.moduleOverride != nil {
 		module = *out.moduleOverride
@@ -133,8 +137,61 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 		if imp.Name != nil {
 			alias = imp.Name.Name
 		}
+		aliases[alias] = true
 		if module != "" && strings.HasPrefix(importPath, module+"/") {
 			imports[alias] = strings.TrimPrefix(importPath, module+"/")
+		}
+	}
+	hintFor := func(expr ast.Expr) string {
+		hint := "unresolved"
+		switch fn := expr.(type) {
+		case *ast.Ident:
+			if fn.Obj == nil || fn.Obj.Kind == ast.Fun {
+				hint = "identifier"
+			}
+		case *ast.SelectorExpr:
+			if alias, ok := fn.X.(*ast.Ident); ok && alias.Obj == nil {
+				if dir, ok := imports[alias.Name]; ok {
+					hint = "package:" + dir
+				}
+			}
+			if hint == "unresolved" {
+				if receiver := receiverType(packageLevel, fn.X); receiver != "" {
+					hint = "receiver:" + receiver
+				}
+			}
+		}
+		return hint
+	}
+	// References record functions used as values (handlers, callbacks,
+	// method values) so they are not mistaken for dead code. They resolve
+	// like calls. Revision comparisons compare calls only and skip them.
+	referenced := map[string]bool{}
+	reference := func(base, fromID, fromName string, root ast.Node) {
+		if out.strict {
+			return
+		}
+		for _, ref := range goValueReferences(root) {
+			hint := ""
+			switch x := ref.expr.(type) {
+			case *ast.Ident:
+				// File-local variables, constants and types are not
+				// functions; neither are builtins, predeclared names and
+				// package names.
+				if (x.Obj == nil && types.Universe.Lookup(x.Name) == nil && !aliases[x.Name]) || (x.Obj != nil && x.Obj.Kind == ast.Fun) {
+					hint = "identifier"
+				}
+			case *ast.SelectorExpr:
+				if h := hintFor(x); h != "unresolved" {
+					hint = h
+				}
+			}
+			id := goReferenceRelationID(base, ref.name, hint)
+			if hint == "" || referenced[id] {
+				continue
+			}
+			referenced[id] = true
+			out.relation(id, fromID, fromName, ref.name, "reference", position(ref.expr.Pos()).Line, hint)
 		}
 	}
 	n := 0
@@ -163,27 +220,6 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 			if d.Body == nil {
 				continue
 			}
-			hintFor := func(expr ast.Expr) string {
-				hint := "unresolved"
-				switch fn := expr.(type) {
-				case *ast.Ident:
-					if fn.Obj == nil || fn.Obj.Kind == ast.Fun {
-						hint = "identifier"
-					}
-				case *ast.SelectorExpr:
-					if alias, ok := fn.X.(*ast.Ident); ok && alias.Obj == nil {
-						if dir, ok := imports[alias.Name]; ok {
-							hint = "package:" + dir
-						}
-					}
-					if hint == "unresolved" {
-						if receiver := receiverType(packageLevel, fn.X); receiver != "" {
-							hint = "receiver:" + receiver
-						}
-					}
-				}
-				return hint
-			}
 			for _, site := range goCallSites(d.Body) {
 				at := position(site.call.Pos())
 				out.call(id, d.Name.Name, site.callee, at.Line, at.Column, hintFor(site.fun))
@@ -192,6 +228,7 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 					out.relation(goRouteRelationID(id, at.Line, at.Column), id, method+" "+path, goHandlerName(handler), "route", at.Line, hintFor(handler))
 				}
 			}
+			reference(id, id, d.Name.Name, d.Body)
 		case *ast.GenDecl:
 			for _, spec := range d.Specs {
 				if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name.Name != "_" {
@@ -213,6 +250,27 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 						n++
 					}
 				}
+			}
+		}
+	}
+	line := func(pos token.Pos) int { return position(pos).Line }
+	for _, init := range goInitializers(file) {
+		fromID, base, fromName := goInitializerSource(rel, init, line)
+		for _, value := range init.values {
+			for _, site := range goCallSites(value) {
+				at := position(site.call.Pos())
+				out.relation(goRelationID(base, site.callee, at.Line, at.Column), fromID, fromName, site.callee, "call", at.Line, hintFor(site.fun))
+			}
+			reference(base, fromID, fromName, value)
+		}
+	}
+	if !out.strict {
+		base := goBlankInitializer(rel)
+		for _, directive := range goDirectiveNames(file) {
+			id := goReferenceRelationID(base, directive.name, "directive")
+			if !referenced[id] {
+				referenced[id] = true
+				out.relation(id, "", "(directive)", directive.name, "reference", line(directive.pos), "identifier")
 			}
 		}
 	}
@@ -272,3 +330,5 @@ func languageDepth(lang string) (string, bool, string) {
 	}
 	return "patterns", false, "none"
 }
+
+func languageOf(rel string) string { return langExts[strings.ToLower(filepathExt(rel))] }

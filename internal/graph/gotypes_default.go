@@ -95,7 +95,18 @@ type goTypePass struct {
 	outcomes   map[string]goOutcome
 	conflicts  map[string]bool
 	dynamic    []goDynamicCall
-	stats      goTypeStats
+	// methodValues are method values and expressions (x.M, T.M used as
+	// values) with a type-checked target.
+	methodValues []goMethodValue
+	stats        goTypeStats
+}
+
+// goMethodValue is a method used as a value, stored as a reference edge.
+type goMethodValue struct {
+	fromID, fromName, file string
+	line                   int
+	target                 string
+	name                   string
 }
 
 // resolveGoTypes type-checks the analyzed module's Go packages from source
@@ -453,6 +464,9 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 				continue
 			}
 			fromID := goSymbolID(file.rel, fn.Name.Name, p.fset.PositionFor(fn.Pos(), false).Line)
+			if !p.options.reviewCalls {
+				p.methodValueReferences(file, info, fromID, fn.Name.Name, fn.Body)
+			}
 			for _, site := range goCallSites(fn.Body) {
 				at := p.fset.PositionFor(site.call.Pos(), false)
 				relation := goRelationID(fromID, site.callee, at.Line, at.Column)
@@ -474,6 +488,58 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 				}
 			}
 		}
+		// Package-level initializers, enumerated like the per-file analyzer
+		// so relation IDs match.
+		line := func(pos token.Pos) int { return p.fset.PositionFor(pos, false).Line }
+		for _, init := range goInitializers(file.file) {
+			fromID, base, fromName := goInitializerSource(file.rel, init, line)
+			for _, value := range init.values {
+				if fromID != "" && !p.options.reviewCalls {
+					p.methodValueReferences(file, info, fromID, fromName, value)
+				}
+				for _, site := range goCallSites(value) {
+					at := p.fset.PositionFor(site.call.Pos(), false)
+					relation := goRelationID(base, site.callee, at.Line, at.Column)
+					outcome, dynamic := p.classify(file, info, site)
+					p.record(relation, outcome)
+					// Blank initializers have no source symbol for dispatch edges.
+					if dynamic != nil && fromID != "" && !p.options.reviewCalls {
+						dynamic.relation, dynamic.fromID, dynamic.fromName, dynamic.file, dynamic.line, dynamic.test = relation, fromID, fromName, file.rel, at.Line, file.test
+						p.dynamic = append(p.dynamic, *dynamic)
+					}
+				}
+			}
+		}
+	}
+}
+
+// methodValueReferences records the module methods root uses as values,
+// such as a callback logger.logf whose receiver is a local variable, which
+// syntax alone cannot attribute.
+func (p *goTypePass) methodValueReferences(file *goTypeFile, info *types.Info, fromID, fromName string, root ast.Node) {
+	seen := map[string]bool{}
+	for _, ref := range goValueReferences(root) {
+		selector, ok := ref.expr.(*ast.SelectorExpr)
+		if !ok {
+			continue
+		}
+		selection := info.Selections[selector]
+		if selection == nil || (selection.Kind() != types.MethodVal && selection.Kind() != types.MethodExpr) {
+			continue
+		}
+		fn, ok := selection.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		if signature, _ := fn.Type().(*types.Signature); signature == nil || signature.Recv() == nil || types.IsInterface(signature.Recv().Type()) {
+			continue // interface method values dispatch dynamically
+		}
+		outcome := p.target(file, fn)
+		if outcome.kind != goTarget || seen[outcome.target] {
+			continue
+		}
+		seen[outcome.target] = true
+		p.methodValues = append(p.methodValues, goMethodValue{fromID: fromID, fromName: fromName, file: file.rel, line: p.fset.PositionFor(selector.Pos(), false).Line, target: outcome.target, name: fn.Name()})
 	}
 }
 
@@ -995,6 +1061,37 @@ func (p *goTypePass) apply(tx *sql.Tx, repo string) error {
 			if ok {
 				p.stats.Dispatch++
 			}
+		}
+	}
+	// Syntax evidence already resolves some method values (receivers of
+	// known local types); those need no second edge.
+	resolved := map[[2]string]bool{}
+	if len(p.methodValues) > 0 {
+		rows, err := tx.QueryContext(p.ctx, "SELECT t.from_id,t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind='reference' AND t.to_id IS NOT NULL", repo)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var from, to string
+			if err := rows.Scan(&from, &to); err != nil {
+				rows.Close()
+				return err
+			}
+			resolved[[2]string{from, to}] = true
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+	}
+	for _, value := range p.methodValues {
+		if resolved[[2]string{scopedID(repo, value.fromID), scopedID(repo, value.target)}] {
+			continue
+		}
+		id := goReferenceRelationID(value.fromID, value.target, goMethodValueHint)
+		if _, err := insert(scopedID(repo, id), value.fromName, value.name, "reference", value.file, value.line, scopedID(repo, value.fromID), scopedID(repo, value.target), goMethodValueHint); err != nil {
+			return err
 		}
 	}
 	return nil

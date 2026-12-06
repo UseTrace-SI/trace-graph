@@ -311,7 +311,7 @@ func capabilitiesCmd() *cobra.Command {
 			"version":           buildVersion(),
 			"analyzer":          caps.Analyzer,
 			"analyzers":         []string{caps.Analyzer},
-			"analyzer_versions": []string{"inventory-v16", "treesitter-v10"},
+			"analyzer_versions": []string{"inventory-v17", "treesitter-v10"},
 			"languages":         caps.Languages,
 			"relationships":     caps.Relationships,
 			"limitations":       caps.Limitations,
