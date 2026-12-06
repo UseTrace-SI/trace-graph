@@ -125,9 +125,9 @@ Platform coverage:
 
 | Platform | Tests in CI | Cross-compile check in CI | In the bundle |
 | --- | --- | --- | --- |
-| Linux amd64 (`ubuntu-latest` runner) | yes | built natively | yes |
-| macOS (`macos-latest` runner) | yes | built natively | yes |
-| linux/arm64, darwin/amd64, darwin/arm64 | no | yes | yes |
+| linux/amd64 (`ubuntu-latest` runner) | yes | built natively | yes |
+| darwin/arm64 (`macos-latest` runner) | yes | built natively, and cross-compiled | yes |
+| linux/arm64, darwin/amd64 | no | yes | yes |
 | windows/amd64, windows/arm64 | no | yes | no |
 
 ## The Tree-sitter build

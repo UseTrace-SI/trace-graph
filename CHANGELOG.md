@@ -13,9 +13,9 @@ bundle's.
 
 ## [0.0.1] - Unreleased
 
-Not yet released. 0.0.1 is the first public version of `trace-graph`; this
-section describes what it contains and will get its date when the bundle is
-published.
+Not yet released. This section describes what 0.0.1 contains and will get
+its date when the bundle is published. Earlier builds were distributed
+without a changelog.
 
 ### Added
 

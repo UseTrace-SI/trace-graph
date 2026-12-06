@@ -70,7 +70,8 @@ go test -race -count=100 -run 'TestRegression|TestCompanion|TestCommitComparison
 go test -race -tags treesitter -count=100 -run 'TestRegression|TestCompanion|TestCommitComparison|TestRevision' -timeout=30m ./...
 ```
 
-and cross-compiles the default build for the platforms it does not test on:
+and cross-compiles the default build for the other release targets and for
+Windows:
 
 ```sh
 for target in windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 linux/arm64; do

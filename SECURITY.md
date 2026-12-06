@@ -38,11 +38,6 @@ What that means for `trace-graph` specifically:
   files with a Content-Security-Policy that allows no network access, with
   mode `0600`.
 
-## Supported Versions
-
-Security fixes are made on the `main` branch and shipped in the next
-coordinated Trace bundle.
-
 ## Reporting a Vulnerability
 
 Please do **not** open a public GitHub issue for security vulnerabilities.
