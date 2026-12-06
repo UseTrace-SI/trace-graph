@@ -118,9 +118,7 @@ func TestMCPToolPanicIsContained(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "t"}, nil)
 	type empty struct{}
 	mcp.AddTool(server, &mcp.Tool{Name: "explode"}, containTool("explode", func(context.Context, *mcp.CallToolRequest, empty) (*mcp.CallToolResult, empty, error) {
-		var m map[string]int
-		m["x"] = 1 // nil map write
-		return nil, empty{}, nil
+		panic("injected handler bug")
 	}))
 	mcp.AddTool(server, &mcp.Tool{Name: "fine"}, containTool("fine", func(context.Context, *mcp.CallToolRequest, empty) (*mcp.CallToolResult, empty, error) {
 		return nil, empty{}, nil
