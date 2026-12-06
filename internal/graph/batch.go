@@ -65,6 +65,8 @@ type fileBatch struct {
 	// shapes collects rename evidence during revision analysis only.
 	shapes map[string]symbolShape
 	err    error
+	// failure replaces the observations of a file whose analysis panicked.
+	failure string
 }
 
 // collisionError reports two declarations sharing a file, name and line.
@@ -77,8 +79,11 @@ func (e *collisionError) Error() string {
 	return fmt.Sprintf("repository contains colliding declaration identities (%s); separate same-name declarations onto different lines", e.id)
 }
 
-// collisionWarning describes the declarations a batch dropped.
-func (b *fileBatch) collisionWarning() string {
+// warning describes an analysis failure or the declarations a batch dropped.
+func (b *fileBatch) warning() string {
+	if b.failure != "" {
+		return b.failure
+	}
 	if len(b.collisions) == 0 {
 		return ""
 	}
