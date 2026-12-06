@@ -258,3 +258,17 @@ func goSignature(fset *token.FileSet, d *ast.FuncDecl) string {
 	}
 	return buf.String()
 }
+
+// languageDepth names the extractor of lang, whether its calls are recorded
+// and how their targets are resolved: Go by go/types, declaration-aware
+// lexical languages through imports and unique declarations, and pattern
+// inventory languages not at all.
+func languageDepth(lang string) (string, bool, string) {
+	switch {
+	case lang == "go":
+		return "go/ast", true, "types"
+	case lexDeclarationLanguage(lang):
+		return "lexical", true, "lexical"
+	}
+	return "patterns", false, "none"
+}

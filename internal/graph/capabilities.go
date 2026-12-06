@@ -29,3 +29,30 @@ func Capabilities() Analysis {
 		"Persistent indexing follows the current checkout; explicit commit comparisons are ephemeral.",
 	}}
 }
+
+// LanguageSupport states how deeply one language is analyzed by this build.
+type LanguageSupport struct {
+	Name string `json:"name"`
+	// Analysis names the extractor: "go/ast" (the Go parser), "lexical"
+	// (declaration-aware scanning of masked source), "patterns" (line
+	// patterns that find common declaration forms only) or "tree-sitter".
+	Analysis string `json:"analysis"`
+	// Symbols reports that declarations are indexed.
+	Symbols bool `json:"symbols"`
+	// Calls reports that call sites are recorded as relationships.
+	Calls bool `json:"calls"`
+	// CallTargets is how call targets are resolved: "types" (package-wide
+	// type checking), "lexical" (imports and unique declarations) or "none".
+	CallTargets string `json:"call_targets"`
+}
+
+// Languages lists every supported language in name order.
+func Languages() []LanguageSupport {
+	names := supportedLanguages()
+	out := make([]LanguageSupport, 0, len(names))
+	for _, name := range names {
+		analysis, calls, targets := languageDepth(name)
+		out = append(out, LanguageSupport{Name: name, Analysis: analysis, Symbols: true, Calls: calls, CallTargets: targets})
+	}
+	return out
+}

@@ -37,6 +37,8 @@ Quick start:
   trace-graph impact AnalyzeRepo         transitive callers (--direction callees)
   trace-graph context --query "parse config" --semantic
   trace-graph mcp                        serve the same lookups to an MCP client`}
+	root.Version = buildVersion()
+	root.SetVersionTemplate("trace-graph {{.Version}}\n")
 	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
 	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root")
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
@@ -125,15 +127,6 @@ func openDB() (*sql.DB, error) {
 		return nil, err
 	}
 	return store.Open(dbPath)
-}
-
-// Version is set by the coordinated Trace bundle build.
-var Version = "dev"
-
-func versionCmd() *cobra.Command {
-	return &cobra.Command{Use: "version", Short: "Print the coordinated bundle version", Args: cobra.NoArgs, Run: func(cmd *cobra.Command, args []string) {
-		fmt.Fprintln(cmd.OutOrStdout(), "trace-graph "+Version)
-	}}
 }
 
 func analyzeCmd() *cobra.Command {
@@ -304,7 +297,7 @@ func capabilitiesCmd() *cobra.Command {
 		caps := graph.Capabilities()
 		report := map[string]any{
 			"protocol":          1,
-			"version":           Version,
+			"version":           buildVersion(),
 			"analyzer":          caps.Analyzer,
 			"analyzers":         []string{caps.Analyzer},
 			"analyzer_versions": []string{"inventory-v16", "treesitter-v10"},
