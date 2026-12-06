@@ -37,7 +37,7 @@ type mcpServer struct{ repo, db string }
 
 func newMCPServer(repo, db string) *mcp.Server {
 	s := &mcpServer{repo: repo, db: db}
-	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: Version}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: buildVersion()}, nil)
 	readOnly := func(title string) *mcp.ToolAnnotations {
 		closed := false
 		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closed}
