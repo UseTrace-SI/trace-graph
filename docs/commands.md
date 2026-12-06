@@ -376,7 +376,7 @@ One JSON object describing the index:
 | --- | --- |
 | `indexed_at` | Time of the last committed generation, Unix milliseconds. |
 | `files`, `symbols` | Indexed source files and symbols. |
-| `calls`, `resolved_calls`, `unresolved_calls` | Call sites observed, and how many resolve to an indexed symbol. |
+| `calls`, `resolved_calls`, `unresolved_calls` | Call sites observed, and how many resolve to an indexed symbol. `unresolved_calls` is `calls` minus `resolved_calls`: every call site without a target, which is the `unresolved` and `dynamic` resolutions together. |
 | `call_resolution` | Call sites by resolution: `typed`, `lexical`, `scip`, `dynamic`, `unresolved`. |
 | `relations` | Relationships by kind: `call`, `import`, `route`, `implements`, `extends`, `dispatch`. |
 | `files_with_warnings`, `file_warnings` | Count, and up to 20 entries, of files whose analysis was incomplete. |

@@ -123,12 +123,14 @@ resolution and the record of the Go type pass. The useful ratio is
   "symbols": 3476,
   "calls": 27050,
   "resolved_calls": 5333,
-  "unresolved_calls": 20962,
+  "unresolved_calls": 21717,
   "call_resolution": {"typed": 5312, "lexical": 21, "dynamic": 755, "unresolved": 20962}
 }
 ```
 
-Those are the numbers for trace-cli (shortened). Most unresolved call sites
+Those are the numbers for trace-cli (shortened). `unresolved_calls` counts
+every call site without a target, so it is the `unresolved` and `dynamic`
+resolutions together (20,962 + 755). Most unresolved call sites
 in a Go repository are calls into the standard library and dependencies,
 which are outside the index by design. `files_with_warnings` above zero, or a
 `go_types.status` other than `complete`, is worth a look.
