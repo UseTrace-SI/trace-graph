@@ -76,6 +76,7 @@ without a changelog.
   on Windows.
 - Data loaded with `import-scip` does not survive a later `analyze` of the
   same database; keep it in a separate `--db`.
-- `health` can exceed its two-second deadline on very large indexes.
+- `health` can exceed its two-second deadline on a very large index when the
+  machine is heavily loaded.
 
 [Unreleased]: https://github.com/UseTrace-SI/trace-graph/commits/main

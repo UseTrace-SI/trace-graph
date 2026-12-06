@@ -260,23 +260,27 @@ repository, which is why a one-file edit costs more than a no-change refresh.
 
 Measured on 2026-12-06 with the default build of this commit on an Intel Core
 i7-13620H (16 threads, 62 GiB RAM, NVMe, ext4), Ubuntu 24.04, Go 1.27.4,
-Git 2.43. The machine was running other builds at the time (load average
-35 to 42), so treat the wall-clock times as upper bounds for this hardware.
+Git 2.43. The machine was shared with other builds during every run; the
+table is the run at load average 13 to 23 on 16 threads, so an idle machine
+should be faster.
 
 | Repository | Indexed | Cold index | No change | One Go file edited | Peak memory | Index size |
 | --- | --- | --- | --- | --- | --- | --- |
-| [trace-cli](https://github.com/UseTrace-SI/trace-cli) at `29de899` | 490 files (453 Go files, 2.6 MB), 3,476 symbols | 4.6–5.8 s | 0.05–0.11 s | 1.9–2.2 s | 97 MB | 52 MB |
-| Python 3.12 standard library | 568 files (10.7 MB), 16,245 symbols | 7.2–15.4 s | 0.04–0.05 s | not measured | 82 MB | 81 MB |
-| Go 1.27.4 `src/cmd` | 2,035 files (30.6 MB of Go), 53,763 symbols | 50–56 s | 0.35–0.43 s | not measured | 606 MB | 476 MB |
+| [trace-cli](https://github.com/UseTrace-SI/trace-cli) at `29de899` | 490 files (453 Go files, 2.6 MB), 3,476 symbols | 2.1–2.8 s | 0.03–0.05 s | 0.9–1.0 s | 97 MB | 52 MB |
+| Python 3.12 standard library | 568 files (10.7 MB), 16,245 symbols | 5.6–7.8 s | 0.07 s | not measured | 82 MB | 81 MB |
+| Go 1.27.4 `src/cmd` | 2,035 files (30.6 MB of Go), 53,763 symbols | 26–36 s | 0.15–0.44 s | not measured | 621 MB | 476 MB |
 
 Commands: `trace-graph --repo REPO --db /tmp/idx/graph.db analyze`, timed with
-`/usr/bin/time`, with the index directory deleted before each cold run. On the
-trace-cli index, `query`, `def`, `impact`, `context` and `health` each
-returned in under 0.2 s and `neighbors` in under 0.5 s.
+`/usr/bin/time`, with the index directory deleted before each cold run. Peak
+memory is the highest seen in any run. On the trace-cli index, `query`,
+`def`, `impact`, `neighbors`, `context` and `health` each returned in under
+0.2 s.
 
-Indexing has a fixed one-minute deadline. The largest tree above came close
-to it on the loaded machine; see [indexing](docs/indexing.md#limits) for what
-happens at the limits and for the full method.
+Load matters: an earlier run of the same commands at load average 35 to 42
+took about twice as long (4.6–5.8 s, 7.2–15.4 s and 50–56 s cold). Indexing
+has a fixed one-minute deadline, and the largest tree came within seconds of
+it in that run; see [indexing](docs/indexing.md#performance) for both runs,
+the full method and what happens at the limits.
 
 ## Data location
 
