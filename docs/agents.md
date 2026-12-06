@@ -1,0 +1,121 @@
+# Agents
+
+Two things make a coding agent use the code map: the tools have to be
+connected, and the agent has to be told when to reach for them. This page
+covers the instruction side and the integration with the Trace CLI. Tool
+setup is in [MCP server](mcp.md).
+
+## agent-guide
+
+```sh
+trace-graph agent-guide                                   # plain text
+trace-graph agent-guide --format claude --write CLAUDE.md
+trace-graph agent-guide --format cursor --write .cursorrules
+trace-graph agent-guide --format agents --write AGENTS.md
+```
+
+| Format | Intended file | Content |
+| --- | --- | --- |
+| `text` (default) | any | a short note: inspect symbols and relationships with trace-graph before editing; prefer `def`, `neighbors`, `impact`, `context` and `inspect` over manual file scanning |
+| `claude` | `CLAUDE.md` | a "Trace Workflow Rules" block, then the text guide |
+| `cursor` | `.cursorrules` | a "Trace Rules" list, then the text guide |
+| `agents` | `AGENTS.md` | a "Trace Agent Workflow Rules" block, then the text guide |
+
+`--strict` appends mandatory rules: consult `context` or `inspect` before
+modifying a symbol, check `impact` before changing a signature, treat
+unresolved symbols as unknown, and refresh after edits.
+
+`--write FILE` **replaces** FILE. To add the guide to instructions you
+already have, append instead:
+
+```sh
+trace-graph agent-guide --format claude >> CLAUDE.md
+```
+
+The command needs no repository and no index; the text is fixed. An unknown
+format fails with
+`unsupported format "x" (expected text, claude, cursor, or agents)`.
+
+### The rule blocks assume the Trace bundle
+
+The `claude`, `cursor` and `agents` blocks are written for the coordinated
+Trace setup. Besides the code-map tools `graph_context`, `graph_neighbors`
+and `graph_impact`, they tell the agent to call `brain_search` and
+`brain_get`, which are tools of the
+[trace-brain](https://github.com/UseTrace-SI/trace-brain) MCP server, and
+they mention its `<private>` tags and `poison_warnings`. If you run
+`trace-graph` on its own, use the `text` format or delete the memory lines.
+
+## Working rules that hold up
+
+Whatever instructions you give, these follow from how the index works:
+
+- **Refresh first.** Lookups answer from the last committed index and never
+  refresh it. After edits that add, move or remove declarations, run
+  `trace-graph refresh`. `graph_context` and `impact` report `indexed_at`.
+- **Use IDs for ambiguous names.** `graph_search` returns an `id` for each
+  symbol; pass it to `graph_neighbors` and `graph_impact` when a name is not
+  unique.
+- **No callers is not proof.** An empty caller list means no *resolved* call.
+  Calls through interfaces, function values, reflection, closures or
+  dependency code may exist. `health` shows how many call sites are
+  unresolved.
+- **Check `truncated`.** Every bounded result says when it was cut.
+
+## With the Trace CLI
+
+`trace-graph` is one of the two companions of the
+[Trace CLI](https://github.com/UseTrace-SI/trace-cli). When the binary is on
+the `PATH` of the Trace daemon:
+
+- **Automatic refresh.** The daemon catches up the code map at startup and
+  queues a refresh after completed agent turns and sessions. Bursts are
+  coalesced, a refresh has a one-minute deadline, and a failure does not fail
+  capture.
+- **Context.** `trace context` and the Trace MCP `get_context` tool include
+  repository-scoped symbols, relationships and the index time.
+- **Plugin dispatch.** `trace graph <command>` runs `trace-graph <command>`
+  for the project, for example
+  `trace --repo /path/to/repo graph compare --base main --head HEAD`.
+- **Review.** `trace review --with-impact` uses
+  [`compare --review-evidence`](comparing-revisions.md#review-evidence).
+
+```sh
+trace companions refresh          # rebuild memory and code map now
+trace companions status --json    # last refresh and its result
+trace companions disable-auto     # stop automatic refresh for this project
+trace companions enable-auto
+```
+
+`TRACE_COMPANIONS=0` in the daemon's environment disables automatic work for
+that daemon process; manual refresh keeps working. Restart a running daemon
+after installing or upgrading `trace-graph` or changing its `PATH`.
+
+In a Trace project the index is stored at `.trace/graph/graph.db`. A
+`.trace-graph/graph.db` that already exists takes precedence, and `--db`
+always overrides.
+
+The index describes the checkout at the time it was indexed. It is not a
+historical graph for every captured turn; for two commits, use
+[`compare`](comparing-revisions.md).
+
+`trace-graph` itself never sends anything anywhere. The Trace CLI is a
+separate program with its own sync: with a connection you approved, it can
+publish bounded, redacted context snapshots derived from the code index. That
+behaviour belongs to the CLI and is documented in its
+[companions guide](https://github.com/UseTrace-SI/trace-cli/blob/main/docs/companions.md).
+
+### The protocol
+
+The Trace CLI talks to `trace-graph` through two commands that speak local
+JSON protocol 1:
+
+| Command | Purpose |
+| --- | --- |
+| `trace-graph --db DB --repo ROOT refresh` | index, reporting `{"protocol":1,"status":"ready","symbols_updated":N}` |
+| `trace-graph --db DB --repo ROOT context --path FILE --query WORDS --limit 20` | bounded context, with `status` `ready`, `missing_index` or `needs_refresh` |
+
+The same commands are available to any other program that wants a bounded
+code map. `trace-graph capabilities` describes the analyzer, languages and
+limitations of the binary, and every `context` answer repeats that
+description in its `analysis` field.
