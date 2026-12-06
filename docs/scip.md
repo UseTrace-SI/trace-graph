@@ -54,11 +54,12 @@ Afterwards `query`, `def`, `neighbors`, `impact`, `context`, `inspect`,
 The import is a one-shot load, not part of incremental indexing, and the two
 do not mix well in one database in this version:
 
-- `import-scip` replaces the symbols of every file it contains, including
-  their kind, signature and scope.
+- `import-scip` overwrites the kind, signature and scope of every symbol it
+  defines (same file, name and line). Other symbols in those files are left
+  as they were.
 - A later `analyze` or `refresh` that finds any changed file recomputes all
   relationship targets. That resets every `scip` edge to `unresolved`, and
-  can also leave native edges into SCIP-replaced symbols unresolved until
+  can also leave native edges into SCIP-overwritten symbols unresolved until
   those files are analyzed again.
 - The Trace daemon refreshes a project's default index automatically, so
   SCIP data imported there does not last.
