@@ -234,7 +234,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 			return err
 		}
 		n += job.count - len(job.batch.collisions)
-		if warning := job.batch.collisionWarning(); warning != "" {
+		if warning := job.batch.warning(); warning != "" {
 			// The type pass would map both declarations to the kept
 			// identity, so the file stays out of it (its package counts as
 			// incomplete) until its content changes.

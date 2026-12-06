@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -29,7 +30,7 @@ Tools (all read-only, bounded and repository-scoped): graph_search,
 graph_def, graph_neighbors, graph_impact, graph_context and graph_cochange.
 They read the last committed index generation and never create, migrate
 or refresh it; run "trace-graph refresh" to update it.`, RunE: func(cmd *cobra.Command, _ []string) error {
-		return newMCPServer(repoPath, dbPath).Run(cmd.Context(), &mcp.StdioTransport{})
+		return newMCPServer(repoPath, dbPath).Run(cmd.Context(), newFilteredStdioTransport(os.Stdin, os.Stdout))
 	}}
 }
 
@@ -45,20 +46,20 @@ func newMCPServer(repo, db string) *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_search", Annotations: readOnly("Search symbols"), Description: "Find symbols (functions, methods, types, variables) in the indexed repository by name. " +
 		"Words match name prefixes and split identifier words: \"analyze\" finds AnalyzeRepo and analyzeFile, \"http\" finds parse_http_request; literal signature words also match. " +
 		"Results are ranked: exact name, then names starting with a word, then relevance. Optionally restrict to one repository-relative file. " +
-		"Returns up to limit symbols (1-50, default 20) with file, line, kind, signature and an ID usable with graph_neighbors and graph_impact."}, s.search)
+		"Returns up to limit symbols (1-50, default 20) with file, line, kind, signature and an ID usable with graph_neighbors and graph_impact."}, containTool("graph_search", s.search))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_def", Annotations: readOnly("Symbol definitions"), Description: "List every definition of an exact symbol name with its file, line, kind and signature (overloads and same-named symbols in different files are all listed). " +
-		"At most limit definitions (1-50, default 20)."}, s.def)
+		"At most limit definitions (1-50, default 20)."}, containTool("graph_def", s.def))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_neighbors", Annotations: readOnly("Direct callers"), Description: "Show the definitions of a symbol (exact name or ID) and its direct callers: call sites resolved to it and interface dispatch sites that may reach it. " +
 		"Unresolved calls are not guessed, so Tree-sitter builds (which do not resolve calls) list no callers. " +
-		"Each list holds at most limit entries (1-50, default 20). Use graph_impact for transitive callers or callees."}, s.neighbors)
+		"Each list holds at most limit entries (1-50, default 20). Use graph_impact for transitive callers or callees."}, containTool("graph_neighbors", s.neighbors))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_impact", Annotations: readOnly("Transitive impact"), Description: "Walk resolved call edges transitively from one symbol (exact name or ID; an ambiguous name is an error that asks for the ID). " +
 		"direction is callers (default: what breaks if it changes), callees (what it depends on) or both; depth 1-20 (default 3); limit 1-200 symbols (default 50); include_dispatch also follows interface dispatch to possible implementations. " +
-		"Unresolved and dynamic calls are never guessed. truncated or deadline_exceeded mark a partial, best-effort result."}, s.impact)
+		"Unresolved and dynamic calls are never guessed. truncated or deadline_exceeded mark a partial, best-effort result."}, containTool("graph_impact", s.impact))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_context", Annotations: readOnly("Code context"), Description: "Read bounded code context: ranked symbols matching query words (all symbols when query is empty), optionally within one repository-relative path, with up to 50 relationships (calls, imports, routes, implements) touching them. " +
 		"semantic reranks candidates by local hashed-word embeddings of names, signatures and paths (not a learned model). limit is 1-50 symbols (default 20). " +
-		"status is ready, missing_index or needs_refresh; indexed_at is the index time in Unix milliseconds."}, s.context)
+		"status is ready, missing_index or needs_refresh; indexed_at is the index time in Unix milliseconds."}, containTool("graph_context", s.context))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_cochange", Annotations: readOnly("Co-changing files"), Description: "List file pairs (sources and configuration such as YAML, JSON, Dockerfiles) that changed together in the same commits, most frequent first, from the last max_count commits of local Git history (1-1000, default 200). " +
-		"Pairs changed together fewer than twice are omitted. Returns at most limit pairs (1-50, default 20). Requires a Git checkout; never fetches."}, s.cochange)
+		"Pairs changed together fewer than twice are omitted. Returns at most limit pairs (1-50, default 20). Requires a Git checkout; never fetches."}, containTool("graph_cochange", s.cochange))
 	return server
 }
 
