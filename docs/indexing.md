@@ -202,9 +202,12 @@ All numbers here were measured on 2026-12-06 with the default build of the
 
 - Intel Core i7-13620H (10 cores, 16 threads), 62 GiB RAM, NVMe SSD, ext4
 - Ubuntu 24.04.3 LTS, Linux 7.0, Go 1.27.4, Git 2.43.0
-- The machine was shared with other builds during every run (load average 35
-  to 42 on 16 threads). Wall-clock times are therefore pessimistic for this
-  hardware; an idle machine was not available to measure.
+- The machine was shared with other builds during every run, and an idle
+  machine was not available to measure. There are two runs of the same
+  commands: one at load average 13 to 23 on 16 threads ("moderate load") and
+  one at load average 35 to 42 ("heavy load"). Wall-clock times roughly
+  doubled under heavy load, so both are pessimistic for this hardware; the
+  counts and index sizes were identical in both runs.
 
 Method: `/usr/bin/time -f '%e s %M KB' trace-graph --repo REPO --db
 SCRATCH/graph.db analyze`, with the index directory outside the repository
@@ -220,21 +223,23 @@ typed, 21 lexical), 755 dynamic and 20,962 unresolved (calls into the
 standard library and dependencies); 113 `implements`, 361 `dispatch`, 130
 `import`, 6 `extends` and 4 `route` edges.
 
-| Run | Wall clock | Peak memory |
-| --- | --- | --- |
-| Cold index (5 runs) | 4.62, 5.16, 5.20, 5.60, 5.79 s | 95–97 MB |
-| Refresh, nothing changed (5 runs) | 0.05–0.11 s | 23 MB |
-| Refresh after editing one Go file (3 runs, on an exported copy) | 1.92, 2.07, 2.24 s | 83–88 MB |
-| Refresh after editing one non-source file | 0.13 s | not recorded |
+| Run | Moderate load | Heavy load | Peak memory |
+| --- | --- | --- | --- |
+| Cold index | 2.14, 2.22, 2.79 s | 4.62, 5.16, 5.20, 5.60, 5.79 s | 84–97 MB |
+| Refresh, nothing changed | 0.03–0.05 s | 0.05–0.11 s | 21–23 MB |
+| Refresh after editing one Go file (3 runs, on an exported copy) | 0.87, 0.93, 1.01 s | 1.92, 2.07, 2.24 s | 82–88 MB |
+| Refresh after editing one non-source file | 0.04 s | 0.13 s | not recorded |
 
 The index file was 51.8 MB. A one-file edit re-parses that file and then
 recomputes relationship targets and the Go type pass for the repository,
-which is what the two seconds are spent on.
+which is what that second or two is spent on.
 
-Lookups on that index, one run each: `query`, `symbols` and `impact` 0.01 s;
-`def`, `inspect dead-code`, `inspect boundaries`, `health` and `report`
+Lookups on that index, one run each under moderate load: `query`, `def` and
+`impact` 0.01 s or less; `neighbors` 0.04 s; `health` 0.09 s; `context`
+0.11 s. Under heavy load: `query`, `symbols` and `impact` 0.01 s; `def`,
+`inspect dead-code`, `inspect boundaries`, `health` and `report`
 0.05–0.10 s; `context` (with and without `--semantic`) 0.17 s; `neighbors`
-0.45 s; `snapshot` 0.49 s. Peak memory was 16–32 MB.
+0.45 s; `snapshot` 0.49 s. Peak memory was 14–32 MB.
 
 ### Python 3.12 standard library
 
@@ -242,10 +247,10 @@ Lookups on that index, one run each: `query`, `symbols` and `impact` 0.01 s;
 files, 10.7 MB of source. Result: 16,245 symbols and 35,652 call sites, of
 which 8,109 resolved lexically.
 
-| Run | Wall clock | Peak memory |
-| --- | --- | --- |
-| Cold index (3 runs) | 7.22, 8.37, 15.36 s | 76–82 MB |
-| Refresh, nothing changed | 0.04–0.05 s | not recorded |
+| Run | Moderate load | Heavy load | Peak memory |
+| --- | --- | --- | --- |
+| Cold index | 5.58, 7.81 s | 7.22, 8.37, 15.36 s | 73–82 MB |
+| Refresh, nothing changed | 0.07 s | 0.04–0.05 s | 23 MB |
 
 The index file was 81 MB.
 
@@ -255,23 +260,27 @@ The index file was 81 MB.
 files, 30.6 MB of Go source. Result: 53,763 symbols and 228,160 call sites,
 of which 151,628 typed.
 
-| Run | Wall clock | Peak memory |
-| --- | --- | --- |
-| Cold index (3 runs) | 49.58, 54.67, 55.73 s | 353–606 MB |
-| First refresh afterwards | 26.81 s | not recorded |
-| Later refreshes, nothing changed | 0.35–0.43 s | not recorded |
+| Run | Moderate load | Heavy load | Peak memory |
+| --- | --- | --- | --- |
+| Cold index | 25.69, 29.74, 36.22 s | 49.58, 54.67, 55.73 s | 353–621 MB |
+| First refresh afterwards | 0.17 s | 26.81 s | 25 MB (moderate load) |
+| Later refreshes, nothing changed | 0.15–0.44 s | 0.35–0.43 s | 25 MB (moderate load) |
+| `health` | 1.09, 1.35, 1.40, 1.96 s | failed: `context deadline exceeded` | 23 MB (moderate load) |
 
 The index file was 476 MB. Three things to take from this tree:
 
-- The cold index came within seconds of the one-minute deadline on the loaded
-  machine. A larger tree, or a slower machine, will hit the deadline, fail,
-  and keep the previous generation. There is no flag to raise it.
-- The cold run reached the type-pass time budget, so the pass was recorded as
-  partial and the first refresh afterwards finished it. That is the 26.81 s
-  row.
-- `trace-graph health` exceeded its two-second deadline on this index and
-  failed with `context deadline exceeded`. Other lookups were not measured on
-  it.
+- Under moderate load the cold index used 26 to 36 seconds of the one-minute
+  indexing deadline. Under heavy load it came within seconds of it. A larger
+  tree, a slower machine or a busier one will hit the deadline, fail, and
+  keep the previous generation. There is no flag to raise it.
+- Under moderate load the Go type pass finished inside the cold run
+  (`go_types.status` was `complete` after the 36.22 s run, and the first
+  refresh had nothing left to do). Under heavy load the cold run reached
+  the type-pass time budget, so the pass was recorded as partial and the
+  first refresh afterwards finished it. That is the 26.81 s cell.
+- `trace-graph health` has a two-second deadline. On this index it took 1.1
+  to 2.0 s under moderate load and failed with `context deadline exceeded`
+  under heavy load. Other lookups were not measured on it.
 
 Lexical analysis is linear in file size: body searches are bounded per
 declaration and brace bodies are matched once per file. Per-file relationship

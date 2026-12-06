@@ -56,7 +56,8 @@ limits. Options:
 - Index a subdirectory: `trace-graph --repo services/api analyze`. Each
   `--repo` is its own index.
 - Retry on a quieter machine if the cause is the deadline; a 30 MB Go tree
-  indexed in 50 to 56 seconds on a heavily loaded 16-thread machine (see
+  indexed in 26 to 36 seconds on a moderately loaded 16-thread machine and in
+  50 to 56 seconds on a heavily loaded one (see
   [performance](indexing.md#performance)).
 
 ### `.traceignore supports relative paths, directory prefixes and single-level globs; ! and ** are unsupported`
@@ -105,10 +106,12 @@ Reasons a real call is missing:
 
 A lookup hit its fixed deadline: two seconds for `health`, `context` and the
 MCP tools, ten for `snapshot`, `inspect`, `report`, `viz` and `cochange`.
-`impact` returns a partial result instead. This happens on very large
-indexes (`health` failed this way on a 476 MB index of 53,763 symbols and
-228,160 call sites) or on a heavily loaded machine. Retry, narrow the query
-with `--path` or a smaller `--limit`, or index a subdirectory.
+`impact` returns a partial result instead. This happens when a very large
+index meets a busy machine: on a 476 MB index of 53,763 symbols and 228,160
+call sites, `health` took 1.1 to 2.0 seconds under moderate load and failed
+this way under heavy load (see [performance](indexing.md#performance)).
+Retry, narrow the query with `--path` or a smaller `--limit`, or index a
+subdirectory.
 
 ### `inspect dead-code` lists code that is in use
 
