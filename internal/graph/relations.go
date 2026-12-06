@@ -38,6 +38,11 @@ func goSymbolID(rel, name string, line int) string {
 	return rel + ":" + name + ":" + strconv.Itoa(line)
 }
 
+// goMethodValueHint marks reference edges derived by the Go type pass
+// (methods used as values); they are rebuilt with every pass like dispatch
+// edges.
+const goMethodValueHint = "method-value"
+
 // goRelationID is the unscoped identity of a call relation.
 func goRelationID(fromID, callee string, line, column int) string {
 	return fromID + "->" + callee + ":" + strconv.Itoa(line) + ":" + strconv.Itoa(column)

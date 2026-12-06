@@ -249,3 +249,5 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 // languageDepth: Tree-sitter builds record the call sites of every grammar
 // but leave their targets unresolved.
 func languageDepth(string) (string, bool, string) { return "tree-sitter", true, "none" }
+
+func languageOf(rel string) string { return tsLanguageNames[strings.ToLower(filepathExt(rel))] }

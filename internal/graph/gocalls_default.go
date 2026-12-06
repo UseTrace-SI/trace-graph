@@ -42,14 +42,15 @@ func goCallee(expr ast.Expr) (ast.Expr, string) {
 	return nil, ""
 }
 
-// goCallSites lists the calls in a function body in source order. A
-// closure's calls belong to the closure, not to the enclosing function.
-func goCallSites(body *ast.BlockStmt) []goCallSite {
+// goCallSites lists the calls in a function body or initializer in source
+// order, including the calls inside closures. A closure has no declaration
+// of its own: it runs on behalf of the function that creates it (deferred,
+// started as a goroutine, or passed as a callback), so its calls are
+// attributed to the enclosing declaration. Dropping them used to leave
+// functions called only from closures without callers.
+func goCallSites(body ast.Node) []goCallSite {
 	var sites []goCallSite
 	ast.Inspect(body, func(node ast.Node) bool {
-		if _, ok := node.(*ast.FuncLit); ok {
-			return false
-		}
 		call, ok := node.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -121,4 +122,176 @@ func goHandlerName(handler ast.Expr) string {
 
 func goRouteRelationID(fromID string, line, column int) string {
 	return fromID + "->route:" + strconv.Itoa(line) + ":" + strconv.Itoa(column)
+}
+
+// goInitializer is a package-level variable declaration with initial values.
+// Its calls run during package initialization and are attributed to the
+// declared variable: the paired name of a one-to-one declaration, or the
+// first non-blank name of a multi-value one. name is nil when every
+// attributed name is blank (var _ = register()).
+type goInitializer struct {
+	name   *ast.Ident
+	values []ast.Expr
+}
+
+func goInitializers(file *ast.File) []goInitializer {
+	var out []goInitializer
+	for _, decl := range file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.VAR {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || len(vs.Values) == 0 {
+				continue
+			}
+			if len(vs.Values) == len(vs.Names) {
+				for i, value := range vs.Values {
+					out = append(out, goInitializer{name: goNamed(vs.Names[i]), values: []ast.Expr{value}})
+				}
+				continue
+			}
+			var name *ast.Ident
+			for _, candidate := range vs.Names {
+				if name = goNamed(candidate); name != nil {
+					break
+				}
+			}
+			out = append(out, goInitializer{name: name, values: vs.Values})
+		}
+	}
+	return out
+}
+
+func goNamed(name *ast.Ident) *ast.Ident {
+	if name == nil || name.Name == "_" {
+		return nil
+	}
+	return name
+}
+
+// goBlankInitializer is the unscoped relation base of calls made by blank
+// package-level initializers of a file (and of directive references). Such
+// relations have no source symbol and the source name "(init)"; they keep
+// their targets reachable.
+func goBlankInitializer(rel string) string { return rel + ":_" }
+
+// goInitializerSource returns the source symbol ID (empty for blank
+// initializers), the relation ID base and the source name of an initializer.
+func goInitializerSource(rel string, init goInitializer, line func(token.Pos) int) (fromID, base, fromName string) {
+	if init.name == nil {
+		return "", goBlankInitializer(rel), "(init)"
+	}
+	id := goSymbolID(rel, init.name.Name, line(init.name.Pos()))
+	return id, id, init.name.Name
+}
+
+// goValueReference is an identifier or selector used as a value (passed,
+// assigned, returned, stored or sent) that may name a function.
+type goValueReference struct {
+	expr ast.Expr // *ast.Ident or *ast.SelectorExpr
+	name string
+}
+
+// goValueReferences lists the function-shaped values in a body or
+// initializer: arguments, assigned and returned values, composite literal
+// elements, sent values and variable initial values that are a plain or
+// package-qualified name. Uses as callees are calls, not references.
+func goValueReferences(root ast.Node) []goValueReference {
+	var refs []goValueReference
+	add := func(expr ast.Expr) {
+		for depth := 0; depth < receiverEvidenceDepth; depth++ {
+			switch x := expr.(type) {
+			case *ast.ParenExpr:
+				expr = x.X
+				continue
+			case *ast.IndexExpr: // explicit instantiation F[int]
+				expr = x.X
+				continue
+			case *ast.IndexListExpr:
+				expr = x.X
+				continue
+			case *ast.Ident:
+				if x.Name != "_" {
+					refs = append(refs, goValueReference{expr: x, name: x.Name})
+				}
+			case *ast.SelectorExpr:
+				refs = append(refs, goValueReference{expr: x, name: x.Sel.Name})
+			}
+			return
+		}
+	}
+	addAll := func(exprs []ast.Expr) {
+		for _, expr := range exprs {
+			add(expr)
+		}
+	}
+	if expr, ok := root.(ast.Expr); ok {
+		add(expr)
+	}
+	ast.Inspect(root, func(node ast.Node) bool {
+		switch x := node.(type) {
+		case *ast.CallExpr:
+			addAll(x.Args)
+		case *ast.AssignStmt:
+			addAll(x.Rhs)
+		case *ast.ReturnStmt:
+			addAll(x.Results)
+		case *ast.CompositeLit:
+			for _, elt := range x.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					add(kv.Value)
+					continue
+				}
+				add(elt)
+			}
+		case *ast.SendStmt:
+			add(x.Value)
+		case *ast.ValueSpec:
+			addAll(x.Values)
+		}
+		return true
+	})
+	return refs
+}
+
+// goReferenceRelationID is the unscoped identity of the references from one
+// source to one name and hint. A function body references a name once,
+// however often it uses it.
+func goReferenceRelationID(base, name, hint string) string {
+	return base + "=>" + name + "@" + hint
+}
+
+// goDirective is a function a file exposes to code that does not call it
+// through Go: //export (cgo) on a function declaration, or the local name of
+// //go:linkname.
+type goDirective struct {
+	name string
+	pos  token.Pos
+}
+
+func goDirectiveNames(file *ast.File) []goDirective {
+	var names []goDirective
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Doc == nil {
+			continue
+		}
+		for _, comment := range fn.Doc.List {
+			if strings.HasPrefix(comment.Text, "//export ") {
+				names = append(names, goDirective{name: fn.Name.Name, pos: comment.Pos()})
+				break
+			}
+		}
+	}
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			rest, ok := strings.CutPrefix(comment.Text, "//go:linkname ")
+			if fields := strings.Fields(rest); ok && len(fields) >= 1 {
+				names = append(names, goDirective{name: fields[0], pos: comment.Pos()})
+			}
+		}
+	}
+	return names
 }

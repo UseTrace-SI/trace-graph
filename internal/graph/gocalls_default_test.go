@@ -13,6 +13,7 @@ import (
 
 // Calls whose function is parenthesized or explicitly instantiated used to
 // be skipped entirely, so F[int](x) was neither observed nor resolvable.
+// Calls inside closures belong to the enclosing function.
 func TestGoCallSitesObserveInstantiatedAndParenthesizedCallees(t *testing.T) {
 	src := `package p
 func F[T any](T) {}
@@ -44,7 +45,7 @@ func Use(t T, fns map[string]func()) {
 			}
 		}
 	}
-	want := "F@7 G@8 F@9 M@10 M@11 fns@12 F@14 Inner@14"
+	want := "F@7 G@8 F@9 M@10 M@11 fns@12 Hidden@13 F@14 Inner@14"
 	if strings.Join(got, " ") != want {
 		t.Fatalf("call sites %v, want %s", got, want)
 	}
