@@ -123,6 +123,19 @@ Platforms without an inode change time (Windows) hash every source on every
 refresh. Switching between the default and Tree-sitter builds invalidates the
 cache and re-analyzes everything.
 
+## Watch mode
+
+`trace-graph analyze --watch` keeps a standalone index current without the
+Trace daemon. After the first index it polls `CheckFreshness` every
+`--interval` (default 1s): one source listing plus a stat per source, hashing
+only sources whose stat key changed. When the working tree stays stale for
+`--debounce` (default 500ms), it runs the same incremental refresh described
+above. A burst of edits therefore becomes one refresh, and a re-index that
+fails (for example while another process holds the SQLite writer) is reported
+and retried after the next quiet period, with the previous generation intact.
+Ctrl-C or SIGTERM stops it cleanly. It reads no daemon state and works in any
+source directory, Git checkout or not.
+
 ## Integrity
 
 - **All or nothing.** A failed scan, a limit failure or a failed database

@@ -13,6 +13,15 @@ bundle's.
 
 ### Added
 
+- **Watch mode.** `analyze --watch` keeps the index current without the Trace
+  daemon: it polls the working tree (`--interval`, default 1s), waits for a
+  burst of edits to stay quiet (`--debounce`, default 500ms), re-indexes
+  incrementally and stops cleanly on Ctrl-C or SIGTERM.
+- **Structured lookups.** `def --json` and `neighbors --json` print the same
+  protocol-1 envelope as `query`, with symbols carrying `id` (short form),
+  `file`, `name`, `kind`, `line` and `signature`; `neighbors` callers carry
+  both the caller's declaration and the call site. `impact --json` already
+  reported its symbol and nodes in that shape.
 - **MCP graph surface.** Six read-only tools join the MCP server:
   `graph_dead_code` (confidence, reasons and file exclusions),
   `graph_boundaries`, `graph_complexity` (a graph-only heuristic),

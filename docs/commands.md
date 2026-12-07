@@ -66,7 +66,7 @@ print nothing, `neighbors` prints empty lists, and all three exit 0.
 ### analyze
 
 ```text
-trace-graph analyze
+trace-graph analyze [--watch] [--interval D] [--debounce D]
 ```
 
 Indexes the repository. The first run analyzes every source file; later runs
@@ -79,6 +79,25 @@ such files).
 The whole generation is committed in one transaction within a one-minute
 deadline. A failed run leaves the previous generation in place. See
 [indexing](indexing.md).
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--watch` | off | Keep running: poll the working tree, then re-index after changes. |
+| `--interval D` | `1s` | How often `--watch` checks the working tree. |
+| `--debounce D` | `500ms` | How long a change must stay quiet before `--watch` re-indexes. |
+
+With `--watch`, the command indexes once, prints
+`watching <repo> for changes (every <interval>, debounce <debounce>); press
+Ctrl-C to stop`, and then polls the same source inventory indexing uses
+(`CheckFreshness`: one listing plus a stat per source, with changed sources
+hashed). A burst of edits is coalesced: the index is refreshed only after the
+set of changed, added and removed files has been stable for the debounce
+period. Each refresh takes the SQLite writer for its own transaction, so
+lookups keep answering from the last committed generation, and a failed
+refresh is reported as `warning: re-index failed: ...` while watching
+continues. Ctrl-C or SIGTERM stops it with exit status 0 after any in-flight
+refresh rolls back or commits. It needs no Trace daemon and works in any
+source directory.
 
 ### refresh
 
@@ -164,17 +183,22 @@ Lists indexed symbols in file and line order as `file:line  kind  name`.
 ### def
 
 ```text
-trace-graph def <name>
+trace-graph def <name> [--json]
 ```
 
 Lists every definition of an exact symbol name as
 `file:line  [kind] signature`. Overloads and same-named symbols in different
 files are all listed.
 
+With `--json`, prints one protocol-1 object instead: `repo` and `definitions`,
+each a symbol with `id` (the short `<file>:<name>:<line>` form), `file`,
+`name`, `kind`, `line` and `signature`. An empty result is
+`"definitions": []`, not an error.
+
 ### neighbors
 
 ```text
-trace-graph neighbors <symbol-or-id>
+trace-graph neighbors <symbol-or-id> [--json]
 ```
 
 Prints the definitions of a symbol and its direct callers: call sites
@@ -193,6 +217,12 @@ callers (neighbors):
 
 Each caller line is `caller  file:line` of the call site (output shortened
 here).
+
+With `--json`, prints one protocol-1 object instead: `repo`, `definitions`
+(the same symbol fields as `def`) and `callers`, each a symbol too (`id`,
+`file`, `name`, `kind`, `line` and `signature` of the caller's declaration)
+plus `symbol` (the caller's name as written at the call site), `call_file` and
+`call_line` (the site itself). Both lists are `[]` when empty, not an error.
 
 ### impact
 
@@ -221,7 +251,10 @@ edges.
 
 The JSON report has `repo`, `indexed_at`, `symbol`, `direction`, `depth`,
 `include_dispatch`, `nodes` (each a symbol with `distance`, `via` and, with
-`--paths`, `path`), `truncated`, `deadline_exceeded` and `analysis`.
+`--paths`, `path`), `truncated`, `deadline_exceeded` and `analysis`. The
+`symbol` and every node carry `id` (the short form), `file`, `name`, `kind`,
+`line` and `signature`, so callers and callees have the same shape in either
+direction.
 
 ### context
 

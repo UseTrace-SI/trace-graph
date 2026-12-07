@@ -111,10 +111,14 @@ Results are returned as structured content. Shapes, shortened:
 {
   "repo": "/path/to/repo",
   "definitions": [{"id": "internal/graph/index.go:AnalyzeRepoReport:102", "file": "internal/graph/index.go", "name": "AnalyzeRepoReport", "kind": "func", "line": 102, "signature": "..."}],
-  "callers": [{"symbol": "AnalyzeRepoContext", "file": "internal/graph/index.go", "line": 71}],
+  "callers": [{"id": "internal/graph/index.go:AnalyzeRepoContext:71", "file": "internal/graph/index.go", "name": "AnalyzeRepoContext", "kind": "func", "line": 71, "signature": "...", "symbol": "AnalyzeRepoContext", "call_file": "internal/graph/index.go", "call_line": 74}],
   "truncated": false
 }
 ```
+
+A caller carries the caller's declaration (`id`, `file`, `name`, `kind`,
+`line`, `signature`) and the call site (`symbol` as written, `call_file`,
+`call_line`).
 
 `graph_impact` returns `repo`, `symbol`, `direction`, `depth`,
 `include_dispatch`, `indexed_at`, `nodes` (symbols with `distance` and

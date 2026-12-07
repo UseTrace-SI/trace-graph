@@ -105,6 +105,7 @@ calls, so they return callers only with the default build.
 ```sh
 cd /path/to/repo
 trace-graph analyze                              # build or refresh the index
+trace-graph analyze --watch                      # keep refreshing it after edits
 trace-graph query analyze repo                   # ranked symbol search
 trace-graph def AnalyzeRepo                      # definitions with signatures
 trace-graph neighbors AnalyzeRepoReport          # definitions and direct callers
@@ -140,7 +141,9 @@ Partial result: depth or result limit reached.
 Used on its own, `analyze` writes the index to `.trace-graph/graph.db` inside
 the repository; add `.trace-graph/` to `.gitignore`, or choose another
 location with `--db`. Lookups never create or refresh an index: run `analyze`
-(or `refresh`, which reports JSON) again after the code changes.
+(or `refresh`, which reports JSON) again after the code changes, or keep
+`trace-graph analyze --watch` running and it re-indexes after a debounced
+change (Ctrl-C stops it).
 
 ## Languages and precision
 

@@ -143,22 +143,52 @@ func openWriteIndex(repo, file string) (*sql.DB, error) {
 }
 
 func analyzeCmd() *cobra.Command {
-	return &cobra.Command{Use: "analyze", Short: "Index the repository (only changed files are re-analyzed)", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+	var watch bool
+	var interval, debounce time.Duration
+	cmd := &cobra.Command{Use: "analyze", Short: "Index the repository (only changed files are re-analyzed)", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		if watch && interval <= 0 {
+			return fmt.Errorf("interval must be positive")
+		}
+		if watch && debounce < 0 {
+			return fmt.Errorf("debounce must not be negative")
+		}
+		ctx := cmd.Context()
+		if watch {
+			var stop context.CancelFunc
+			ctx, stop = watchContext(ctx)
+			defer stop()
+		}
 		db, err := openDB()
 		if err != nil {
 			return err
 		}
 		defer db.Close()
-		report, err := graph.AnalyzeRepoReport(cmd.Context(), repoPath, db)
+		report, err := graph.AnalyzeRepoReport(ctx, repoPath, db)
 		if err != nil {
+			if watch && ctx.Err() != nil {
+				return nil // interrupted before watching started
+			}
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "analyzed %d symbols\n", report.Symbols)
-		for _, warning := range report.Warnings {
-			fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s: %s\n", warning.Path, warning.Warning)
+		printAnalyzeReport(cmd.OutOrStdout(), cmd.ErrOrStderr(), report)
+		if !watch {
+			return nil
 		}
-		return nil
+		return runAnalyzeWatch(ctx, db, repoPath, interval, debounce, cmd.OutOrStdout(), cmd.ErrOrStderr())
 	}}
+	cmd.Flags().BoolVar(&watch, "watch", false, "keep running and re-index after file changes")
+	cmd.Flags().DurationVar(&interval, "interval", time.Second, "how often --watch checks for changes")
+	cmd.Flags().DurationVar(&debounce, "debounce", 500*time.Millisecond, "quiet period after a change before --watch re-indexes")
+	return cmd
+}
+
+// printAnalyzeReport writes the sentence and file warnings of one indexing
+// run; analyze prints it for the first run and after every --watch re-index.
+func printAnalyzeReport(out, errOut io.Writer, report graph.Report) {
+	fmt.Fprintf(out, "analyzed %d symbols\n", report.Symbols)
+	for _, warning := range report.Warnings {
+		fmt.Fprintf(errOut, "warning: %s: %s\n", warning.Path, warning.Warning)
+	}
 }
 
 // symbolList is the --json form of symbols and query.
@@ -288,8 +318,25 @@ defaults to 100 and is capped at 1000.`, Args: cobra.ArbitraryArgs, RunE: func(c
 	return cmd
 }
 
+// defReport is the protocol-1 JSON form of def.
+type defReport struct {
+	Protocol    int          `json:"protocol"`
+	Repo        string       `json:"repo"`
+	Definitions []codeSymbol `json:"definitions"`
+}
+
+// neighborsReport is the protocol-1 JSON form of neighbors. Each caller is a
+// symbol with the call site as symbol, call_file and call_line.
+type neighborsReport struct {
+	Protocol    int          `json:"protocol"`
+	Repo        string       `json:"repo"`
+	Definitions []codeSymbol `json:"definitions"`
+	Callers     []callerRef  `json:"callers"`
+}
+
 func neighborsCmd() *cobra.Command {
-	return &cobra.Command{Use: "neighbors <symbol-or-id>", Short: "Show a symbol's definitions and direct callers", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	var asJSON bool
+	cmd := &cobra.Command{Use: "neighbors <symbol-or-id>", Short: "Show a symbol's definitions and direct callers", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		db, err := readIndex()
 		if err != nil {
 			return err
@@ -299,20 +346,26 @@ func neighborsCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(neighborsReport{Protocol: 1, Repo: repoPath, Definitions: result.Definitions, Callers: result.Callers})
+		}
 		fmt.Fprintln(cmd.OutOrStdout(), "definitions:")
 		for _, d := range result.Definitions {
 			fmt.Fprintf(cmd.OutOrStdout(), "  %s:%d  %s\n", d.File, d.Line, d.Kind)
 		}
 		fmt.Fprintln(cmd.OutOrStdout(), "callers (neighbors):")
 		for _, c := range result.Callers {
-			fmt.Fprintf(cmd.OutOrStdout(), "  %s  %s:%d\n", c.Symbol, c.File, c.Line)
+			fmt.Fprintf(cmd.OutOrStdout(), "  %s  %s:%d\n", c.Symbol, c.CallFile, c.CallLine)
 		}
 		return nil
 	}}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit protocol-1 JSON with IDs and call sites")
+	return cmd
 }
 
 func defCmd() *cobra.Command {
-	return &cobra.Command{Use: "def <name>", Short: "Show definitions and signatures for a symbol name", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	var asJSON bool
+	cmd := &cobra.Command{Use: "def <name>", Short: "Show definitions and signatures for a symbol name", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		db, err := readIndex()
 		if err != nil {
 			return err
@@ -322,11 +375,16 @@ func defCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(defReport{Protocol: 1, Repo: repoPath, Definitions: defs})
+		}
 		for _, d := range defs {
 			fmt.Fprintf(cmd.OutOrStdout(), "%s:%d  [%s] %s\n", d.File, d.Line, d.Kind, d.Signature)
 		}
 		return nil
 	}}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit protocol-1 JSON with IDs and signatures")
+	return cmd
 }
 
 func capabilitiesCmd() *cobra.Command {

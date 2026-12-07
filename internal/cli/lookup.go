@@ -43,11 +43,15 @@ func lookupDefinitions(ctx context.Context, db *sql.DB, repo, name string, limit
 	return publicSymbols(defs), rows.Err()
 }
 
-// callerRef is a call or dispatch site that reaches a symbol.
+// callerRef is a call or dispatch site that reaches a symbol. The embedded
+// symbol is the caller's declaration (empty when an old index stored no
+// target); Symbol is the caller name as written at the site, and CallFile and
+// CallLine locate the site itself.
 type callerRef struct {
-	Symbol string `json:"symbol"`
-	File   string `json:"file"`
-	Line   int    `json:"line"`
+	codeSymbol
+	Symbol   string `json:"symbol"`
+	CallFile string `json:"call_file"`
+	CallLine int    `json:"call_line"`
 }
 
 type neighborsResult struct {
@@ -81,7 +85,8 @@ func lookupNeighbors(ctx context.Context, db *sql.DB, repo, selector string, lim
 		return result, err
 	}
 	publicSymbols(result.Definitions)
-	rows, err = db.QueryContext(ctx, `SELECT DISTINCT r.from_symbol,r.file,r.line FROM relations r LEFT JOIN relation_targets t ON t.relation_id=r.id
+	rows, err = db.QueryContext(ctx, `SELECT DISTINCT COALESCE(s.id,''),COALESCE(s.file,''),COALESCE(s.name,r.from_symbol),COALESCE(s.kind,''),COALESCE(s.line,0),COALESCE(substr(s.signature,1,2048),''),r.from_symbol,r.file,r.line
+ FROM relations r LEFT JOIN relation_targets t ON t.relation_id=r.id LEFT JOIN symbols s ON s.id=t.from_id
  WHERE r.repo=? AND r.kind IN ('call','dispatch') AND (t.to_id IN (SELECT id FROM symbols WHERE repo=? AND (name=? OR id IN (?,?))) OR (t.relation_id IS NULL AND r.to_symbol=?)) ORDER BY r.file,r.line LIMIT ?`, repo, repo, selector, selector, scoped, selector, sqlLimit(limit))
 	if err != nil {
 		return result, err
@@ -89,9 +94,10 @@ func lookupNeighbors(ctx context.Context, db *sql.DB, repo, selector string, lim
 	defer rows.Close()
 	for rows.Next() {
 		var c callerRef
-		if err := rows.Scan(&c.Symbol, &c.File, &c.Line); err != nil {
+		if err := rows.Scan(&c.ID, &c.File, &c.Name, &c.Kind, &c.Line, &c.Signature, &c.Symbol, &c.CallFile, &c.CallLine); err != nil {
 			return result, err
 		}
+		c.ID = graph.UnscopedID(c.ID)
 		result.Callers = append(result.Callers, c)
 	}
 	return result, rows.Err()
