@@ -3,7 +3,9 @@
 `trace-graph mcp` serves the code map of one repository to a
 [Model Context Protocol](https://modelcontextprotocol.io) client over
 stdin/stdout. It gives an agent structured lookups (search, definitions,
-callers, impact, context, co-change) without shelling out.
+callers, impact, context, co-change, dead code, boundaries, complexity,
+diagrams, ad hoc queries and a token-budgeted repository map) without
+shelling out.
 
 ```sh
 trace-graph --repo /path/to/repo mcp
@@ -20,10 +22,11 @@ trace-graph --repo /path/to/repo mcp
 - **Bounded.** Each call has a two-second deadline (ten seconds for
   `graph_cochange`) and returns at most 64 KiB of structured JSON. Beyond
   that, trailing entries are dropped and the result carries
-  `truncated: true`. `graph_search`, `graph_def`, `graph_neighbors`,
-  `graph_impact` and `graph_cochange` also set `truncated` when their own
-  `limit` cut the list; `graph_context` does not (see
-  [results](#results)).
+  `truncated: true`. Every list tool except `graph_context` also sets
+  `truncated` when its own `limit` cut the list; `graph_context` does not
+  (see [results](#results)). `graph_diagram` renders within a third of the
+  byte bound, and `graph_map` reports omitted files and symbols in addition
+  to `truncated`.
 - **Local.** The server makes no network connection. The only program it
   runs is `git`, for `graph_cochange`.
 
@@ -69,6 +72,12 @@ The server identifies itself as `trace-graph` with the binary's version.
 | `graph_impact` | `symbol` (required; name or ID), `direction` (`callers`, `callees` or `both`), `depth` 1–20 (3), `limit` 1–200 (50), `include_dispatch` | transitive report, as [`impact --json`](commands.md#impact) |
 | `graph_context` | `query`, `path`, `limit` 1–50 (20), `semantic` | protocol-1 context, as [`context`](commands.md#context) |
 | `graph_cochange` | `max_count` 1–1000 (200), `limit` 1–50 (20) | co-changing file pairs, as [`cochange`](commands.md#cochange) |
+| `graph_dead_code` | `include_low_confidence`, `exclude` (up to 16 globs), `limit` 1–200 (50) | dead code candidates with confidence, as [`inspect dead-code`](commands.md#inspect-dead-code) |
+| `graph_boundaries` | `limit` 1–200 (50), applied to each list | boundaries and cross-boundary calls, as [`inspect boundaries`](commands.md#inspect-boundaries) |
+| `graph_complexity` | `limit` 1–200 (50) | ranked functions, as [`inspect complexity`](commands.md#inspect-complexity) |
+| `graph_diagram` | `format` (`mermaid` or `dot`), `limit` 1–500 (200) | Mermaid or Graphviz DOT text, as [`viz --format`](commands.md#viz) |
+| `graph_query` | `query`, `where` (up to 8), `limit` 1–200 (50) | filtered symbols, as [`query --where`](commands.md#query) |
+| `graph_map` | `tokens` 1–4000 (1000) | token-budgeted repository map, as [`map`](commands.md#map) |
 
 Unknown arguments are rejected. Note that `graph_impact` has tighter limits
 than the `impact` command (200 symbols instead of 1,000, default 50).
@@ -129,6 +138,26 @@ only when the 64 KiB bound dropped entries.
   "truncated": false
 }
 ```
+
+`graph_dead_code` returns `repo`, `symbols` (each a symbol with `confidence`
+and, for low confidence, `reason`), `low_confidence_omitted` and
+`truncated`. `graph_boundaries` returns `repo`, `boundaries`
+(`name`, `symbols`), `cross_boundary_calls` (`from_symbol`, `to_symbol`,
+`from_boundary`, `to_boundary`, `file`, `line`) and `truncated`.
+`graph_complexity` returns `repo`, `metric` (the heuristic's definition),
+`symbols` (each with `callers`, `callees`, `dispatch` and `score`) and
+`truncated`.
+
+`graph_diagram` returns `repo`, `format`, `diagram` (the text) and
+`truncated`. The diagram is rendered within a third of the 64 KiB bound, so
+the JSON envelope and its escaping always fit.
+
+`graph_query` returns the same shape as `graph_search`. `graph_map`
+returns `protocol`, `repo`, `tokens` (the budget), `used_tokens`, `files`
+(each with `file`, `symbols` and `score`), `symbols` (included),
+`omitted_files`, `omitted_symbols`, `truncated` and `map` (the text).
+`used_tokens` is an estimate of four bytes per token, not a model
+tokenizer.
 
 ### Errors
 

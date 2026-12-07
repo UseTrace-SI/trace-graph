@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,8 +176,16 @@ document.getElementById("search").addEventListener("input", (e) => {
 `
 
 func vizCmd() *cobra.Command {
-	var output string
-	cmd := &cobra.Command{Use: "viz", Short: "Generate an interactive HTML visualization of the code graph", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+	var output, format string
+	var limit int
+	cmd := &cobra.Command{Use: "viz", Short: "Export the code graph as HTML, Mermaid or DOT", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
+		format = strings.ToLower(strings.TrimSpace(format))
+		if format != "html" && !diagramFormats[format] {
+			return fmt.Errorf("unsupported format %q (want html, mermaid or dot)", format)
+		}
+		if limit < 1 || limit > 1000 {
+			return fmt.Errorf("limit must be 1-1000")
+		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
 		db, err := readIndex()
@@ -187,6 +196,30 @@ func vizCmd() *cobra.Command {
 		data, err := loadVizData(ctx, db, repoPath)
 		if err != nil {
 			return err
+		}
+		if format != "html" {
+			// Text diagrams default to stdout; an explicit output flag
+			// still writes a file.
+			out := output
+			if !cmd.Flags().Changed("output") && !cmd.Flags().Changed("out") && !cmd.Flags().Changed("file") {
+				out = "-"
+			}
+			text, truncated, err := renderDiagram(data, format, limit, 0)
+			if err != nil {
+				return err
+			}
+			if out == "" || out == "-" {
+				_, err = io.WriteString(cmd.OutOrStdout(), text)
+				return err
+			}
+			if err := os.MkdirAll(filepath.Dir(out), 0700); err != nil {
+				return err
+			}
+			if err := os.WriteFile(out, []byte(text), 0600); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s (%s diagram, %d nodes, %d edges, truncated %v)\n", out, format, len(data.Nodes), len(data.Edges), truncated)
+			return nil
 		}
 		payload, err := json.Marshal(data)
 		if err != nil {
@@ -202,9 +235,11 @@ func vizCmd() *cobra.Command {
 		fmt.Fprintf(cmd.OutOrStdout(), "wrote %s (%d nodes, %d edges)\n", output, len(data.Nodes), len(data.Edges))
 		return nil
 	}}
-	cmd.Flags().StringVarP(&output, "output", "o", "./graph.html", "output HTML file")
-	cmd.Flags().StringVar(&output, "out", "./graph.html", "output HTML file (alias)")
-	cmd.Flags().StringVar(&output, "file", "./graph.html", "output HTML file (alias)")
+	cmd.Flags().StringVarP(&output, "output", "o", "./graph.html", "output file")
+	cmd.Flags().StringVar(&output, "out", "./graph.html", "output file (alias)")
+	cmd.Flags().StringVar(&output, "file", "./graph.html", "output file (alias)")
+	cmd.Flags().StringVar(&format, "format", "html", "output format: html, mermaid or dot")
+	cmd.Flags().IntVar(&limit, "limit", 200, "maximum diagram nodes for mermaid and dot (1-1000)")
 	return cmd
 }
 

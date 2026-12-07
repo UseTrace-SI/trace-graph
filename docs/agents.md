@@ -61,9 +61,11 @@ Whatever instructions you give, these follow from how the index works:
   dependency code may exist. `health` shows how many call sites are
   unresolved.
 - **Check `truncated`, and know where it is missing.** `query --json`,
-  `symbols --json`, `impact --json`, `snapshot` and the MCP tools
-  `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact` and
-  `graph_cochange` say when a result was cut. `context` and `graph_context`
+  `symbols --json`, `impact --json`, `snapshot`, `map --json` and the MCP
+  tools `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
+  `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
+  `graph_complexity`, `graph_diagram`, `graph_query` and `graph_map` say
+  when a result was cut. `context` and `graph_context`
   do not: they return at most `limit` symbols (20 by default, 50 at most) and
   at most 50 relationships with no flag, and `graph_context` sets `truncated`
   only when the 64 KiB size bound drops entries. A `context` answer with

@@ -37,11 +37,12 @@ func mcpCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "mcp", Short: "Serve code map tools over MCP (stdio)", Args: cobra.NoArgs, Long: `Serve the code map of --repo to an MCP client over stdin/stdout.
 
 Lookup tools (read-only, bounded and repository-scoped): graph_search,
-graph_def, graph_neighbors, graph_impact, graph_context and graph_cochange.
-They read the last committed index generation and never create or migrate
-it. Every result carries "freshness": whether the index still matches the
-working tree (fresh, stale with changed/added/removed file counts,
-missing_index or unknown).
+graph_def, graph_neighbors, graph_impact, graph_context, graph_cochange,
+graph_dead_code, graph_boundaries, graph_complexity, graph_diagram,
+graph_query and graph_map. They read the last committed index generation
+and never create or migrate it. Every result carries "freshness": whether
+the index still matches the working tree (fresh, stale with
+changed/added/removed file counts, missing_index or unknown).
 
 graph_refresh updates the index incrementally (only changed files are
 analyzed again) within a time budget of at most 60 seconds. With
@@ -93,6 +94,20 @@ func newMCPServerOptions(repo, db string, options mcpOptions) *mcp.Server {
 		"status is ready, missing_index or needs_refresh; indexed_at is the index time in Unix milliseconds."}, containTool("graph_context", s.context))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_cochange", Annotations: readOnly("Co-changing files"), Description: "List file pairs (sources and configuration such as YAML, JSON, Dockerfiles) that changed together in the same commits, most frequent first, from the last max_count commits of local Git history (1-1000, default 200). " +
 		"Pairs changed together fewer than twice are omitted. Returns at most limit pairs (1-50, default 20). Requires a Git checkout; never fetches."}, containTool("graph_cochange", s.cochange))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_dead_code", Annotations: readOnly("Dead code candidates"), Description: "List functions and methods that nothing in the index calls, dispatches to, references as a value or registers as a route handler, skipping entry points and tests. " +
+		"Each result carries a confidence (high when the index resolves every way the symbol could be used, low otherwise) and a reason for low confidence. Set include_low_confidence to list them too. " +
+		"exclude skips files matching a glob or directory prefix (at most 16 patterns). Returns at most limit symbols (1-200, default 50); low_confidence_omitted counts filtered low-confidence results."}, containTool("graph_dead_code", s.deadCode))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_boundaries", Annotations: readOnly("Package boundaries"), Description: "List the namespaces of the index with their symbol counts and every resolved call that crosses from one namespace to another (package boundaries for Go, scopes or directories elsewhere). " +
+		"Each list holds at most limit entries (1-200, default 50); truncated marks a cut result."}, containTool("graph_boundaries", s.boundaries))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_complexity", Annotations: readOnly("Structural complexity"), Description: "Rank functions and methods by a graph-only complexity heuristic: score is 1 + distinct resolved callees (call and dispatch edges), with distinct callers and dispatch targets reported. " +
+		"This is a lower bound and ranking signal, not cyclomatic complexity: the index stores relationships, not branches. Returns at most limit symbols (1-200, default 50), highest score first."}, containTool("graph_complexity", s.complexity))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_diagram", Annotations: readOnly("Diagram export"), Description: "Export the graph as a text diagram: Mermaid flowchart (format mermaid, default) or Graphviz DOT (format dot). Nodes are files and symbols, with contains and resolved call edges. " +
+		"At most limit nodes (1-500, default 200) and four edges per node; truncated marks a cut diagram."}, containTool("graph_diagram", s.diagram))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_query", Annotations: readOnly("Filtered symbol query"), Description: "Read-only ad hoc query over the index: optional ranked symbol words plus field filters. " +
+		"Each where entry is field<op>value with field file, name, kind or line; string fields accept = and !=, line also accepts <, <=, > and >=. At most 8 filters are ANDed. " +
+		"Returns at most limit symbols (1-200, default 50) with truncation."}, containTool("graph_query", s.query))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_map", Annotations: readOnly("Repository map"), Description: "Return a compact repository map that fits a token budget (tokens 1-4000, default 1000). " +
+		"Symbols are ranked by resolved call-graph importance and files by the summed importance of their symbols; omitted_files and omitted_symbols report what did not fit, and map holds the text."}, containTool("graph_map", s.mapTool))
 	closed := false
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_refresh", Annotations: &mcp.ToolAnnotations{Title: "Refresh the index", ReadOnlyHint: false, DestructiveHint: &closed, IdempotentHint: true, OpenWorldHint: &closed}, Description: "Update the code map index from the working tree, creating it if needed. Only files whose content changed since the last index are analyzed again. " +
 		"max_seconds bounds the work (1-60, default 60); a refresh that does not finish in time changes nothing and returns an error. " +

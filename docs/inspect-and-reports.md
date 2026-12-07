@@ -89,6 +89,24 @@ dependency from one package on another. For TypeScript, JavaScript, Python,
 Rust and Java the stored namespace is a scope inside a file
 (`lex:<file>#<container>`), so the list is much finer-grained there.
 
+## inspect complexity
+
+*Where is the call graph thickest?*
+
+```console
+$ trace-graph inspect complexity --limit 3
+  20  internal/graph/analyze_default.go:101  func  analyzeFile  (callers 3, callees 19, dispatch 0)
+  19  internal/graph/index.go:154  func  analyzeRepo  (callers 1, callees 18, dispatch 0)
+  18  internal/cli/root.go:26  func  newRoot  (callers 14, callees 17, dispatch 0)
+Partial result: limit reached.
+```
+
+Ranks functions and methods by `score = 1 + distinct resolved callees`, with
+distinct callers and dispatch targets alongside. It is a graph-only
+heuristic and a lower bound, not cyclomatic complexity: the index stores
+relationships, not branches. Use it to pick where to look, then read the
+code.
+
 ## cochange
 
 *Which files tend to change together?*
@@ -188,3 +206,23 @@ a Content-Security-Policy without network access, and is written with mode
 The page embeds the whole graph with no cap, so its size grows with the
 index (about 0.6 MB for this repository's 884 symbols). For a large
 repository prefer `report`, which is bounded.
+
+For text diagram formats, use `--format mermaid` or `--format dot`:
+
+```console
+$ trace-graph viz --format mermaid --limit 5
+graph LR
+  n0["cmd/trace-graph/main.go"]
+  n1["main"]
+  n2["internal/cli/changes.go"]
+  n3["symbolChange"]
+  n4["changesCmd"]
+  n0 --> n1
+  n2 --> n3
+  n2 --> n4
+```
+
+Mermaid renders as a flowchart and DOT as a Graphviz digraph, with file and
+symbol nodes, `contains` edges and resolved call edges. `--limit` caps nodes
+(default 200); at most four edges per node are kept. Both formats go to
+stdout unless `-o` names a file.

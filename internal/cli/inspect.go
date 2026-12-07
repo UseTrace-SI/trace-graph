@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"go/token"
 	"io"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -79,14 +80,16 @@ type boundariesReport struct {
 	Repo               string              `json:"repo"`
 	Boundaries         []boundaryInfo      `json:"boundaries"`
 	CrossBoundaryCalls []crossBoundaryCall `json:"cross_boundary_calls"`
+	Truncated          bool                `json:"truncated,omitempty"`
 }
 
 func inspectCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "inspect", Short: "Inspect repository changes, paths, dead code and boundaries"}
+	cmd := &cobra.Command{Use: "inspect", Short: "Inspect repository changes, paths, dead code, boundaries and complexity"}
 	cmd.AddCommand(inspectChangesCmd())
 	cmd.AddCommand(inspectTracePathCmd())
 	cmd.AddCommand(inspectDeadCodeCmd())
 	cmd.AddCommand(inspectBoundariesCmd())
+	cmd.AddCommand(inspectComplexityCmd())
 	return cmd
 }
 
@@ -528,6 +531,7 @@ type deadSymbol struct {
 
 func inspectDeadCodeCmd() *cobra.Command {
 	var asJSON, all bool
+	var exclude []string
 	cmd := &cobra.Command{Use: "dead-code", Short: "List functions and methods with no callers or references", Long: `List functions and methods that nothing in the index calls, dispatches to,
 references as a value (callbacks, handlers, method values) or registers as
 a route handler.
@@ -540,7 +544,10 @@ never reported, nor are languages whose calls this build does not record.
 Each result has a confidence: high when the index resolves every way the
 symbol could be used, low otherwise (for example an exported method that
 may satisfy an interface from a dependency). Only high-confidence results
-are listed unless --all is given.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+are listed unless --all is given.
+
+--exclude skips results whose file matches a glob (path.Match syntax) or a
+directory prefix; repeat it for several patterns.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
 		db, err := readIndex()
@@ -551,7 +558,7 @@ are listed unless --all is given.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Co
 		if err := requireRepoState(ctx, db, repoPath); err != nil {
 			return err
 		}
-		report, err := deadCode(ctx, db, repoPath, all)
+		report, err := deadCode(ctx, db, repoPath, all, exclude)
 		if err != nil {
 			return err
 		}
@@ -575,10 +582,31 @@ are listed unless --all is given.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Co
 	}}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON")
 	cmd.Flags().BoolVar(&all, "all", false, "also list low-confidence results")
+	cmd.Flags().StringArrayVar(&exclude, "exclude", nil, "skip files matching a glob or directory prefix (repeatable)")
 	return cmd
 }
 
-func deadCode(ctx context.Context, db *sql.DB, repo string, all bool) (deadCodeReport, error) {
+// excludedPath reports whether a repository-relative file matches one of the
+// exclusion patterns. A pattern is a path.Match glob, a plain path, or a
+// directory prefix when it ends in "/" (or matches a leading directory).
+func excludedPath(file string, patterns []string) bool {
+	for _, pattern := range patterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		if matched, err := path.Match(pattern, file); err == nil && matched {
+			return true
+		}
+		prefix := strings.TrimSuffix(pattern, "/")
+		if file == prefix || strings.HasPrefix(file, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []string) (deadCodeReport, error) {
 	report := deadCodeReport{Protocol: 1, Repo: repo, Symbols: []deadSymbol{}}
 	incoming := map[string]bool{}
 	rows, err := db.QueryContext(ctx, `SELECT t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind IN ('call','dispatch','reference','route') AND t.to_id IS NOT NULL`, repo)
@@ -628,7 +656,7 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool) (deadCodeR
 		}
 		c.key = c.namespace + "\x00" + c.Kind + "\x00" + receiver + "\x00" + c.Name
 		declarations[c.key]++
-		if !incoming[c.ID] && !isEntryPointOrTest(c.codeSymbol) {
+		if !incoming[c.ID] && !isEntryPointOrTest(c.codeSymbol) && !excludedPath(c.File, exclude) {
 			candidates = append(candidates, c)
 		}
 	}
@@ -719,106 +747,10 @@ func inspectBoundariesCmd() *cobra.Command {
 		if err := requireRepoState(ctx, db, repoPath); err != nil {
 			return err
 		}
-
-		// namespace per symbol
-		nsMap := map[string]string{}
-		nsRows, err := db.QueryContext(ctx, "SELECT symbol_id, namespace FROM symbol_scopes WHERE repo=?", repoPath)
+		report, err := boundaries(ctx, db, repoPath, 0)
 		if err != nil {
 			return err
 		}
-		for nsRows.Next() {
-			var id, ns string
-			if err := nsRows.Scan(&id, &ns); err != nil {
-				nsRows.Close()
-				return err
-			}
-			nsMap[id] = ns
-		}
-		if err := nsRows.Err(); err != nil {
-			nsRows.Close()
-			return err
-		}
-		nsRows.Close()
-
-		counts := map[string]int{}
-		for _, ns := range nsMap {
-			counts[ns]++
-		}
-		boundaries := []boundaryInfo{}
-		for name, n := range counts {
-			boundaries = append(boundaries, boundaryInfo{Name: name, Symbols: n})
-		}
-		sort.Slice(boundaries, func(i, j int) bool { return boundaries[i].Name < boundaries[j].Name })
-
-		cross := []crossBoundaryCall{}
-		// Need symbol names.
-		symName := map[string]string{}
-		symRows, err := db.QueryContext(ctx, "SELECT id, name FROM symbols WHERE repo=?", repoPath)
-		if err != nil {
-			return err
-		}
-		for symRows.Next() {
-			var id, name string
-			if err := symRows.Scan(&id, &name); err != nil {
-				symRows.Close()
-				return err
-			}
-			symName[id] = name
-		}
-		if err := symRows.Err(); err != nil {
-			symRows.Close()
-			return err
-		}
-		symRows.Close()
-
-		relRows, err := db.QueryContext(ctx, `SELECT t.from_id, t.to_id, r.file, r.line FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind='call' AND t.to_id IS NOT NULL`, repoPath)
-		if err != nil {
-			return err
-		}
-		for relRows.Next() {
-			var fromID, toID, file string
-			var line int
-			if err := relRows.Scan(&fromID, &toID, &file, &line); err != nil {
-				relRows.Close()
-				return err
-			}
-			fromNS := nsMap[fromID]
-			toNS := nsMap[toID]
-			if fromNS == "" || toNS == "" || fromNS == toNS {
-				continue
-			}
-			cross = append(cross, crossBoundaryCall{
-				From:         symName[fromID],
-				To:           symName[toID],
-				FromBoundary: fromNS,
-				ToBoundary:   toNS,
-				File:         file,
-				Line:         line,
-			})
-		}
-		if err := relRows.Err(); err != nil {
-			relRows.Close()
-			return err
-		}
-		relRows.Close()
-		sort.Slice(cross, func(i, j int) bool {
-			if cross[i].FromBoundary != cross[j].FromBoundary {
-				return cross[i].FromBoundary < cross[j].FromBoundary
-			}
-			if cross[i].ToBoundary != cross[j].ToBoundary {
-				return cross[i].ToBoundary < cross[j].ToBoundary
-			}
-			return cross[i].From < cross[j].From
-		})
-
-		report := boundariesReport{Protocol: 1, Repo: repoPath, Boundaries: boundaries, CrossBoundaryCalls: cross}
-		if report.Boundaries == nil {
-			report.Boundaries = []boundaryInfo{}
-		}
-		if report.CrossBoundaryCalls == nil {
-			report.CrossBoundaryCalls = []crossBoundaryCall{}
-		}
-
 		if asJSON {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
 		}
@@ -837,4 +769,253 @@ func inspectBoundariesCmd() *cobra.Command {
 	}}
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON")
 	return cmd
+}
+
+// boundaries groups symbols by namespace and lists cross-namespace calls. A
+// limit above zero caps each list and sets truncated; 0 is unbounded.
+func boundaries(ctx context.Context, db *sql.DB, repo string, limit int) (boundariesReport, error) {
+	report := boundariesReport{Protocol: 1, Repo: repo, Boundaries: []boundaryInfo{}, CrossBoundaryCalls: []crossBoundaryCall{}}
+	// namespace per symbol
+	nsMap := map[string]string{}
+	nsRows, err := db.QueryContext(ctx, "SELECT symbol_id, namespace FROM symbol_scopes WHERE repo=?", repo)
+	if err != nil {
+		return report, err
+	}
+	for nsRows.Next() {
+		var id, ns string
+		if err := nsRows.Scan(&id, &ns); err != nil {
+			nsRows.Close()
+			return report, err
+		}
+		nsMap[id] = ns
+	}
+	if err := nsRows.Err(); err != nil {
+		nsRows.Close()
+		return report, err
+	}
+	nsRows.Close()
+
+	counts := map[string]int{}
+	for _, ns := range nsMap {
+		counts[ns]++
+	}
+	for name, n := range counts {
+		report.Boundaries = append(report.Boundaries, boundaryInfo{Name: name, Symbols: n})
+	}
+	sort.Slice(report.Boundaries, func(i, j int) bool { return report.Boundaries[i].Name < report.Boundaries[j].Name })
+
+	// Need symbol names.
+	symName := map[string]string{}
+	symRows, err := db.QueryContext(ctx, "SELECT id, name FROM symbols WHERE repo=?", repo)
+	if err != nil {
+		return report, err
+	}
+	for symRows.Next() {
+		var id, name string
+		if err := symRows.Scan(&id, &name); err != nil {
+			symRows.Close()
+			return report, err
+		}
+		symName[id] = name
+	}
+	if err := symRows.Err(); err != nil {
+		symRows.Close()
+		return report, err
+	}
+	symRows.Close()
+
+	relRows, err := db.QueryContext(ctx, `SELECT t.from_id, t.to_id, r.file, r.line FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind='call' AND t.to_id IS NOT NULL`, repo)
+	if err != nil {
+		return report, err
+	}
+	for relRows.Next() {
+		var fromID, toID, file string
+		var line int
+		if err := relRows.Scan(&fromID, &toID, &file, &line); err != nil {
+			relRows.Close()
+			return report, err
+		}
+		fromNS := nsMap[fromID]
+		toNS := nsMap[toID]
+		if fromNS == "" || toNS == "" || fromNS == toNS {
+			continue
+		}
+		report.CrossBoundaryCalls = append(report.CrossBoundaryCalls, crossBoundaryCall{
+			From:         symName[fromID],
+			To:           symName[toID],
+			FromBoundary: fromNS,
+			ToBoundary:   toNS,
+			File:         file,
+			Line:         line,
+		})
+	}
+	if err := relRows.Err(); err != nil {
+		relRows.Close()
+		return report, err
+	}
+	relRows.Close()
+	sort.Slice(report.CrossBoundaryCalls, func(i, j int) bool {
+		if report.CrossBoundaryCalls[i].FromBoundary != report.CrossBoundaryCalls[j].FromBoundary {
+			return report.CrossBoundaryCalls[i].FromBoundary < report.CrossBoundaryCalls[j].FromBoundary
+		}
+		if report.CrossBoundaryCalls[i].ToBoundary != report.CrossBoundaryCalls[j].ToBoundary {
+			return report.CrossBoundaryCalls[i].ToBoundary < report.CrossBoundaryCalls[j].ToBoundary
+		}
+		return report.CrossBoundaryCalls[i].From < report.CrossBoundaryCalls[j].From
+	})
+	if limit > 0 {
+		if len(report.Boundaries) > limit {
+			report.Boundaries, report.Truncated = report.Boundaries[:limit], true
+		}
+		if len(report.CrossBoundaryCalls) > limit {
+			report.CrossBoundaryCalls, report.Truncated = report.CrossBoundaryCalls[:limit], true
+		}
+	}
+	return report, nil
+}
+
+// ---------- inspect complexity ----------
+
+// complexityMetric describes the graph-only complexity score. It is a
+// heuristic: the index stores relationships, not branch counts.
+const complexityMetric = "score = 1 + distinct resolved callees (call and dispatch); callers is the distinct inbound count. A heuristic from the index, not cyclomatic complexity."
+
+type complexityEntry struct {
+	codeSymbol
+	Callers  int `json:"callers"`
+	Callees  int `json:"callees"`
+	Dispatch int `json:"dispatch"`
+	Score    int `json:"score"`
+}
+
+type complexityReport struct {
+	Protocol  int               `json:"protocol"`
+	Repo      string            `json:"repo"`
+	Metric    string            `json:"metric"`
+	Symbols   []complexityEntry `json:"symbols"`
+	Truncated bool              `json:"truncated"`
+}
+
+func inspectComplexityCmd() *cobra.Command {
+	var asJSON bool
+	var limit int
+	cmd := &cobra.Command{Use: "complexity", Short: "Rank functions and methods by structural complexity", Long: `Rank functions and methods by a graph-only complexity heuristic.
+
+score is 1 + the number of distinct resolved callees (call and dispatch
+edges). callers is the number of distinct resolved inbound callers and
+dispatch is the number of distinct dispatch targets. This is not
+cyclomatic complexity: the index stores relationships, not branches, so
+the score is a lower bound and a ranking signal, not a verdict.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		if limit < 1 || limit > 1000 {
+			return fmt.Errorf("limit must be 1-1000")
+		}
+		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
+		defer cancel()
+		db, err := readIndex()
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if err := requireRepoState(ctx, db, repoPath); err != nil {
+			return err
+		}
+		report, err := complexity(ctx, db, repoPath, limit)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+		}
+		for _, s := range report.Symbols {
+			fmt.Fprintf(cmd.OutOrStdout(), "%4d  %s:%d  %s  %s  (callers %d, callees %d, dispatch %d)\n", s.Score, s.File, s.Line, s.Kind, s.Name, s.Callers, s.Callees, s.Dispatch)
+		}
+		if len(report.Symbols) == 0 {
+			fmt.Fprintln(cmd.OutOrStdout(), "no functions indexed")
+		}
+		if report.Truncated {
+			fmt.Fprintln(cmd.OutOrStdout(), "Partial result: limit reached.")
+		}
+		return nil
+	}}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON")
+	cmd.Flags().IntVar(&limit, "limit", 50, "maximum symbols (1-1000)")
+	return cmd
+}
+
+// complexity ranks functions and methods by out-degree in the resolved call
+// graph, with inbound counts for context. It reads only the index.
+func complexity(ctx context.Context, db *sql.DB, repo string, limit int) (complexityReport, error) {
+	report := complexityReport{Protocol: 1, Repo: repo, Metric: complexityMetric, Symbols: []complexityEntry{}}
+	rows, err := db.QueryContext(ctx, `SELECT t.from_id, t.to_id, r.kind FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind IN ('call','dispatch') AND t.to_id IS NOT NULL`, repo)
+	if err != nil {
+		return report, err
+	}
+	out := map[string]map[string]bool{}
+	in := map[string]map[string]bool{}
+	dispatch := map[string]map[string]bool{}
+	for rows.Next() {
+		var from, to, kind string
+		if err := rows.Scan(&from, &to, &kind); err != nil {
+			rows.Close()
+			return report, err
+		}
+		if out[from] == nil {
+			out[from] = map[string]bool{}
+		}
+		out[from][to] = true
+		if in[to] == nil {
+			in[to] = map[string]bool{}
+		}
+		in[to][from] = true
+		if kind == "dispatch" {
+			if dispatch[from] == nil {
+				dispatch[from] = map[string]bool{}
+			}
+			dispatch[from][to] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return report, err
+	}
+	rows.Close()
+
+	symRows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=? AND kind IN ('func','method')", repo)
+	if err != nil {
+		return report, err
+	}
+	for symRows.Next() {
+		var s complexityEntry
+		if err := symRows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+			symRows.Close()
+			return report, err
+		}
+		s.Callers = len(in[s.ID])
+		s.Callees = len(out[s.ID])
+		s.Dispatch = len(dispatch[s.ID])
+		s.Score = 1 + s.Callees
+		report.Symbols = append(report.Symbols, s)
+	}
+	if err := symRows.Err(); err != nil {
+		symRows.Close()
+		return report, err
+	}
+	symRows.Close()
+	sort.Slice(report.Symbols, func(i, j int) bool {
+		a, b := report.Symbols[i], report.Symbols[j]
+		if a.Score != b.Score {
+			return a.Score > b.Score
+		}
+		if a.Callers != b.Callers {
+			return a.Callers > b.Callers
+		}
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		return a.Line < b.Line
+	})
+	if len(report.Symbols) > limit {
+		report.Symbols, report.Truncated = report.Symbols[:limit], true
+	}
+	return report, nil
 }

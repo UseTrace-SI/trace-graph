@@ -76,7 +76,7 @@ func TestMCPToolsAreReadOnlyAndAnswerFromTheIndex(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		write("a.go", fmt.Sprintf("package p\n\n// revision %d\nfunc AnalyzeRepo() { analyzeFile() }\n", i))
-		write("b.go", fmt.Sprintf("package p\n\n// revision %d\nfunc analyzeFile() {}\nfunc Caller() { AnalyzeRepo() }\n", i))
+		write("b.go", fmt.Sprintf("package p\n\n// revision %d\nfunc analyzeFile() {}\nfunc Caller() { AnalyzeRepo() }\nfunc orphan() {}\n", i))
 		compareTestGit(t, root, "add", "-A")
 		compareTestGit(t, root, "commit", "-qm", fmt.Sprintf("change %d", i))
 	}
@@ -89,6 +89,9 @@ func TestMCPToolsAreReadOnlyAndAnswerFromTheIndex(t *testing.T) {
 	var names []string
 	for _, tool := range tools.Tools {
 		names = append(names, tool.Name)
+		if tool.InputSchema == nil {
+			t.Fatalf("%s has no input schema", tool.Name)
+		}
 		if tool.Name == "graph_refresh" {
 			// The only writer: it updates the index and nothing else.
 			if tool.Annotations == nil || tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint == nil || *tool.Annotations.DestructiveHint || !tool.Annotations.IdempotentHint {
@@ -101,7 +104,7 @@ func TestMCPToolsAreReadOnlyAndAnswerFromTheIndex(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if got := strings.Join(names, ","); got != "graph_cochange,graph_context,graph_def,graph_impact,graph_neighbors,graph_refresh,graph_search" {
+	if got := strings.Join(names, ","); got != "graph_boundaries,graph_cochange,graph_complexity,graph_context,graph_dead_code,graph_def,graph_diagram,graph_impact,graph_map,graph_neighbors,graph_query,graph_refresh,graph_search" {
 		t.Fatalf("tools: %s", got)
 	}
 
@@ -177,6 +180,97 @@ func TestMCPToolsAreReadOnlyAndAnswerFromTheIndex(t *testing.T) {
 	var cochange mcpCochangeOutput
 	if msg := callMCP(t, client, "graph_cochange", map[string]any{"max_count": 10}, &cochange); msg != "" || len(cochange.Pairs) != 1 || cochange.Pairs[0].A != "a.go" || cochange.Pairs[0].B != "b.go" || cochange.Pairs[0].Count != 2 {
 		t.Fatalf("cochange: %q %+v", msg, cochange)
+	}
+
+	var dead mcpDeadCodeOutput
+	// Tree-sitter builds resolve no call targets, so every candidate is
+	// low confidence and omitted by default.
+	treesitter := strings.HasPrefix(graph.Capabilities().Analyzer, "treesitter")
+	wantConfidence, wantDefault := "high", 1
+	if treesitter {
+		wantConfidence, wantDefault = "low", 0
+	}
+	if msg := callMCP(t, client, "graph_dead_code", map[string]any{"include_low_confidence": true}, &dead); msg != "" {
+		t.Fatalf("dead code: %q %+v", msg, dead)
+	}
+	foundOrphan := false
+	for _, symbol := range dead.Symbols {
+		if symbol.Name == "orphan" {
+			foundOrphan = true
+			if symbol.Confidence != wantConfidence {
+				t.Fatalf("orphan confidence: %+v", symbol)
+			}
+		}
+	}
+	if !foundOrphan || (!treesitter && len(dead.Symbols) != 1) {
+		t.Fatalf("dead code: %+v", dead)
+	}
+	if msg := callMCP(t, client, "graph_dead_code", map[string]any{}, &dead); msg != "" || len(dead.Symbols) != wantDefault || (treesitter && dead.LowConfidenceOmitted == 0) {
+		t.Fatalf("dead code default confidence: %q %+v", msg, dead)
+	}
+	if msg := callMCP(t, client, "graph_dead_code", map[string]any{"include_low_confidence": true, "exclude": []string{"a.go"}}, &dead); msg != "" {
+		t.Fatalf("dead code exclude other file: %q %+v", msg, dead)
+	}
+	for _, symbol := range dead.Symbols {
+		if symbol.File == "a.go" {
+			t.Fatalf("excluded file listed: %+v", dead)
+		}
+	}
+	if msg := callMCP(t, client, "graph_dead_code", map[string]any{"include_low_confidence": true, "exclude": []string{"*.go"}}, &dead); msg != "" || len(dead.Symbols) != 0 {
+		t.Fatalf("dead code exclude all: %q %+v", msg, dead)
+	}
+
+	var bounds mcpBoundariesOutput
+	if msg := callMCP(t, client, "graph_boundaries", map[string]any{}, &bounds); msg != "" || len(bounds.Boundaries) == 0 || len(bounds.CrossBoundaryCalls) != 0 {
+		t.Fatalf("boundaries: %q %+v", msg, bounds)
+	}
+
+	wantScore := 2
+	if treesitter {
+		wantScore = 1 // no call targets are resolved
+	}
+	var cplx mcpComplexityOutput
+	if msg := callMCP(t, client, "graph_complexity", map[string]any{"limit": 2}, &cplx); msg != "" || len(cplx.Symbols) != 2 || !cplx.Truncated || cplx.Symbols[0].Score != wantScore {
+		t.Fatalf("complexity: %q %+v", msg, cplx)
+	}
+	if msg := callMCP(t, client, "graph_complexity", map[string]any{"limit": 201}, &cplx); !strings.Contains(msg, "limit must be 1-200") {
+		t.Fatalf("complexity limit: %q", msg)
+	}
+
+	var diagram mcpDiagramOutput
+	if msg := callMCP(t, client, "graph_diagram", map[string]any{"format": "mermaid", "limit": 3}, &diagram); msg != "" || !strings.HasPrefix(diagram.Diagram, "graph LR") || !diagram.Truncated {
+		t.Fatalf("diagram: %q %+v", msg, diagram)
+	}
+	if msg := callMCP(t, client, "graph_diagram", map[string]any{"format": "dot"}, &diagram); msg != "" || !strings.HasPrefix(diagram.Diagram, "digraph trace_graph") {
+		t.Fatalf("dot diagram: %q %+v", msg, diagram)
+	}
+	if msg := callMCP(t, client, "graph_diagram", map[string]any{"format": "svg"}, &diagram); !strings.Contains(msg, "format must be mermaid or dot") {
+		t.Fatalf("diagram format: %q", msg)
+	}
+
+	var filtered mcpSymbolsOutput
+	if msg := callMCP(t, client, "graph_query", map[string]any{"where": []string{"kind=func"}}, &filtered); msg != "" || len(filtered.Symbols) != 4 {
+		t.Fatalf("query where kind: %q %+v", msg, filtered)
+	}
+	if msg := callMCP(t, client, "graph_query", map[string]any{"query": "analyze", "where": []string{"file=a.go"}}, &filtered); msg != "" || len(filtered.Symbols) != 1 || filtered.Symbols[0].Name != "AnalyzeRepo" {
+		t.Fatalf("query words and where: %q %+v", msg, filtered)
+	}
+	if msg := callMCP(t, client, "graph_query", map[string]any{"where": []string{"table=secrets"}}, &filtered); !strings.Contains(msg, "unknown where field") {
+		t.Fatalf("query unknown field: %q", msg)
+	}
+	if msg := callMCP(t, client, "graph_query", map[string]any{"where": []string{"kind"}}, &filtered); !strings.Contains(msg, "no operator") {
+		t.Fatalf("query missing operator: %q", msg)
+	}
+	if msg := callMCP(t, client, "graph_query", map[string]any{}, &filtered); !strings.Contains(msg, "needs words or where") {
+		t.Fatalf("query empty: %q", msg)
+	}
+
+	var repoMapOut repoMap
+	if msg := callMCP(t, client, "graph_map", map[string]any{"tokens": 200}, &repoMapOut); msg != "" || repoMapOut.Text == "" || repoMapOut.UsedTokens > 200 || repoMapOut.Tokens != 200 {
+		t.Fatalf("map: %q %+v", msg, repoMapOut)
+	}
+	if msg := callMCP(t, client, "graph_map", map[string]any{"tokens": 4001}, &repoMapOut); !strings.Contains(msg, "tokens must be 1-4000") {
+		t.Fatalf("map tokens: %q", msg)
 	}
 }
 

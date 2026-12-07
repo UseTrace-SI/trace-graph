@@ -36,6 +36,7 @@ Quick start:
   trace-graph neighbors AnalyzeRepo      direct callers
   trace-graph impact AnalyzeRepo         transitive callers (--direction callees)
   trace-graph context --query "parse config" --semantic
+  trace-graph map --tokens 512           token-budgeted repository map
   trace-graph mcp                        serve the same lookups to an MCP client`}
 	root.Version = buildVersion()
 	root.SetVersionTemplate("trace-graph {{.Version}}\n")
@@ -85,6 +86,7 @@ Quick start:
 	root.AddCommand(capabilitiesCmd())
 	root.AddCommand(vizCmd())
 	root.AddCommand(reportCmd())
+	root.AddCommand(mapCmd())
 	root.AddCommand(contextCmd())
 	root.AddCommand(refreshCmd())
 	root.AddCommand(mcpCmd())
@@ -234,7 +236,15 @@ func symbolsCmd() *cobra.Command {
 func queryCmd() *cobra.Command {
 	var limit int
 	var asJSON bool
-	cmd := &cobra.Command{Use: "query <words>", Short: "Search symbols by name prefix and identifier words, best match first", Args: cobra.MinimumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	var where []string
+	cmd := &cobra.Command{Use: "query [words] [--where FILTER]", Short: "Search symbols by name words and/or exact field filters", Long: `Ranked symbol search. Words match name prefixes and split identifier
+words (see store.NewSymbolSearch).
+
+--where adds a read-only filter over the index: field<op>value, where field
+is file, name, kind or line. String fields accept = and !=; line accepts
+=, !=, <, <=, > and >=. Repeat --where to AND several filters; at most 8
+apply. Values may be quoted to include spaces. With --where, --limit
+defaults to 100 and is capped at 1000.`, Args: cobra.ArbitraryArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		if limit < 0 {
 			return fmt.Errorf("limit must not be negative")
 		}
@@ -242,22 +252,39 @@ func queryCmd() *cobra.Command {
 		if len(text) > 4096 {
 			return fmt.Errorf("query exceeds 4096 bytes")
 		}
+		if strings.TrimSpace(text) == "" && len(where) == 0 {
+			return fmt.Errorf("query needs words or --where")
+		}
+		if len(where) > 0 {
+			if limit == 0 {
+				limit = 100
+			}
+			if limit > 1000 {
+				return fmt.Errorf("limit must be 1-1000 with --where")
+			}
+		}
 		db, err := readIndex()
 		if err != nil {
 			return err
 		}
 		defer db.Close()
-		symbols, _, err := searchSymbols(cmd.Context(), db, repoPath, text, "", probeLimit(limit))
+		ctx := cmd.Context()
+		if len(where) > 0 {
+			// The ad hoc surface has a fixed two-second budget, like the
+			// other bounded lookups.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+		}
+		symbols, err := querySymbols(ctx, db, repoPath, text, where, probeLimit(limit))
 		if err != nil {
 			return err
 		}
-		if symbols == nil {
-			symbols = []codeSymbol{}
-		}
 		return printSymbols(cmd, symbols, limit, asJSON)
 	}}
-	cmd.Flags().IntVar(&limit, "limit", 0, "maximum symbols (0 lists every match)")
+	cmd.Flags().IntVar(&limit, "limit", 0, "maximum symbols (0 lists every match; with --where, 100)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit protocol-1 JSON with IDs and signatures")
+	cmd.Flags().StringArrayVar(&where, "where", nil, "read-only filter field<op>value, e.g. kind=func (repeatable, at most 8)")
 	return cmd
 }
 

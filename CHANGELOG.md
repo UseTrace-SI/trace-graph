@@ -11,6 +11,24 @@ bundle's.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP graph surface.** Six read-only tools join the MCP server:
+  `graph_dead_code` (confidence, reasons and file exclusions),
+  `graph_boundaries`, `graph_complexity` (a graph-only heuristic),
+  `graph_diagram` (Mermaid or DOT), `graph_query` (filtered ad hoc query)
+  and `graph_map` (token-budgeted repository map).
+- **Ad hoc query.** `query --where FILTER` narrows symbol search with
+  read-only `field<op>value` filters over `file`, `name`, `kind` and `line`,
+  with a clause cap, bound parameters and a row limit.
+- **Complexity ranking.** `inspect complexity` ranks functions and methods
+  by distinct resolved callees, with inbound callers and dispatch targets.
+- **Diagram export.** `viz --format mermaid|dot` exports the graph as text.
+- **Repository map.** `map --tokens N` prints a ranked repository map that
+  fits a token budget and reports omitted files and symbols.
+- **Dead-code exclusions.** `inspect dead-code --exclude GLOB` skips files
+  by glob or directory prefix.
+
 ## [0.0.1] - Unreleased
 
 Not yet released. This section describes what 0.0.1 contains and will get

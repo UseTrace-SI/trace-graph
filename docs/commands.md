@@ -11,8 +11,8 @@ trace-graph [--repo DIR] [--db FILE] <command> [flags]
 | Group | Commands |
 | --- | --- |
 | Index | [`analyze`](#analyze), [`refresh`](#refresh), [`import-scip`](#import-scip) |
-| Look up | [`query`](#query), [`symbols`](#symbols), [`def`](#def), [`neighbors`](#neighbors), [`impact`](#impact), [`context`](#context) |
-| Inspect | [`inspect changes`](#inspect-changes), [`inspect trace-path`](#inspect-trace-path), [`inspect dead-code`](#inspect-dead-code), [`inspect boundaries`](#inspect-boundaries), [`cochange`](#cochange), [`health`](#health) |
+| Look up | [`query`](#query), [`symbols`](#symbols), [`def`](#def), [`neighbors`](#neighbors), [`impact`](#impact), [`context`](#context), [`map`](#map) |
+| Inspect | [`inspect changes`](#inspect-changes), [`inspect trace-path`](#inspect-trace-path), [`inspect dead-code`](#inspect-dead-code), [`inspect boundaries`](#inspect-boundaries), [`inspect complexity`](#inspect-complexity), [`cochange`](#cochange), [`health`](#health) |
 | Report | [`report`](#report), [`viz`](#viz) |
 | Compare | [`snapshot`](#snapshot), [`changes`](#changes), [`compare`](#compare) |
 | Agents | [`mcp`](#mcp), [`agent-guide`](#agent-guide) |
@@ -116,12 +116,24 @@ not incremental.
 ### query
 
 ```text
-trace-graph query <words> [--limit N] [--json]
+trace-graph query [words] [--where FILTER] [--limit N] [--json]
 ```
 
-Ranked symbol search. All arguments are joined into one query of up to 4,096
-bytes; the first 16 words (runs of letters, digits and `_`) are used, and
-punctuation and full-text operators are never interpreted.
+Ranked symbol search, optionally narrowed by exact field filters. All
+arguments are joined into one query of up to 4,096 bytes; the first 16 words
+(runs of letters, digits and `_`) are used, and punctuation and full-text
+operators are never interpreted.
+
+`--where` is a read-only filter over the index: `field<op>value`, where
+`field` is `file`, `name`, `kind` or `line`. String fields accept `=` and
+`!=`; `line` also accepts `<`, `<=`, `>` and `>=`. Repeat `--where` to AND
+filters; at most 8 apply. Values may be quoted to contain spaces, and are
+always bound as SQL parameters, never interpolated. With `--where`,
+`--limit` defaults to 100 and is capped at 1000; without it, `0` still lists
+every match. A filtered query has a two-second deadline. Words and filters
+combine, so
+`query analyze --where kind=func --where file=internal/cli/root.go` ranks the
+matches and then keeps only that file's functions.
 
 A word matches a symbol whose name or split identifier words start with it,
 or whose name, words or signature contain it. Identifiers are split at
@@ -134,7 +146,8 @@ with names weighted over split words over signatures.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--limit N` | `0` | Maximum symbols; `0` lists every match. |
+| `--where FILTER` | none | Read-only filter `field<op>value`; repeatable, at most 8. |
+| `--limit N` | `0` | Maximum symbols; `0` lists every match (100 with `--where`, capped at 1000). |
 | `--json` | off | One object: `repo`, `symbols` (`id`, `file`, `name`, `kind`, `line`, `signature`) and `truncated` when `--limit` cut the list. |
 
 Text output is `file:line  kind  name`.
@@ -239,6 +252,25 @@ plus up to 500 symbols in files whose path contains a query word, within
 symbol's split name, signature and file path. They are not a learned model,
 and nothing is sent anywhere.
 
+### map
+
+```text
+trace-graph map [--tokens N] [--json]
+```
+
+Prints a compact repository map that fits a token budget (default 1024,
+1–100000). Symbols are ranked by resolved call-graph importance (inbound
+callers weigh three, outbound callees one), files by the summed importance
+of their symbols, and lines are added until the next one would exceed the
+budget. Text output is one `file:` header followed by `kind name` lines.
+
+`--json` prints `protocol`, `repo`, `tokens` (the budget), `used_tokens`,
+`files` (each with `file`, `symbols` and `score`), `symbols` (included),
+`omitted_files`, `omitted_symbols`, `truncated` and `map` (the text).
+`used_tokens` estimates four bytes per token, not a model tokenizer; the
+budget is enforced against that estimate. An empty index produces an empty
+map and `truncated: false`.
+
 ## Inspect
 
 ### inspect changes
@@ -287,13 +319,19 @@ Dispatch edges are not followed.
 ### inspect dead-code
 
 ```text
-trace-graph inspect dead-code [--json]
+trace-graph inspect dead-code [--all] [--exclude GLOB] [--json]
 ```
 
 Lists symbols that no resolved `call` or `dispatch` edge reaches, skipping
 entry points and tests: `main`, `init`, names starting with `Test`,
 `Benchmark`, `Example`, `Fuzz` or `test_`, and files whose path contains
 `_test.`, `.test.`, `.spec.` or `/testdata/`.
+
+Each result has a `confidence` (`high` or `low`) and, for low confidence, a
+`reason`. Only high-confidence results are listed unless `--all` is given;
+the count left out is printed and reported as `low_confidence_omitted`.
+`--exclude` skips a file by `path.Match` glob or directory prefix and may be
+repeated.
 
 Treat the list as candidates. It includes types and variables (nothing
 "calls" them), HTTP route handlers, and functions reached only through
@@ -326,6 +364,24 @@ Rust and Java it is a scope inside a file, written
 `lex:<file>#<container>` with `#static` and `#export` markers. For
 lexical-inventory languages and SCIP imports it is the file's directory, and
 in a Tree-sitter build it is the file.
+
+### inspect complexity
+
+```text
+trace-graph inspect complexity [--limit N] [--json]
+```
+
+Ranks functions and methods by a graph-only complexity heuristic. Each entry
+has `callers` (distinct resolved inbound callers), `callees` (distinct
+resolved outbound targets), `dispatch` (distinct dispatch targets) and
+`score`, which is `1 + callees`. Results are ordered by score, then callers,
+then file and line; `--limit` (default 50, 1–1000) caps the list and sets
+`truncated`.
+
+This is not cyclomatic complexity. The index stores relationships, not
+branches, so the score is a lower bound and a ranking signal, not a verdict;
+the JSON `metric` field says so. A Tree-sitter build resolves no call
+targets, so every score is 1 there.
 
 ### cochange
 
@@ -412,12 +468,15 @@ See [inspection and reports](inspect-and-reports.md#report).
 ### viz
 
 ```text
-trace-graph viz [-o FILE]
+trace-graph viz [--format html|mermaid|dot] [--limit N] [-o FILE]
 ```
 
-Writes a self-contained interactive HTML explorer of files, symbols and
-resolved calls. `-o`, `--output`, `--out` and `--file` all name the output
-file; the default is `./graph.html`. See
+Exports files, symbols and resolved calls. `html` (the default) writes a
+self-contained interactive explorer; `mermaid` and `dot` print a text
+diagram, or write it with `-o`. `-o`, `--output`, `--out` and `--file` all
+name the output file; HTML defaults to `./graph.html`, text diagrams to
+stdout. `--limit` (default 200, 1–1000) caps diagram nodes; at most four
+edges per node are kept. See
 [inspection and reports](inspect-and-reports.md#viz).
 
 ## Compare
@@ -476,7 +535,9 @@ trace-graph --repo /path/to/repo mcp
 
 Serves the code map of `--repo` to an MCP client over stdin/stdout. Tools:
 `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
-`graph_context` and `graph_cochange`. See [MCP server](mcp.md).
+`graph_context`, `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
+`graph_complexity`, `graph_diagram`, `graph_query` and `graph_map`. See
+[MCP server](mcp.md).
 
 ### agent-guide
 
