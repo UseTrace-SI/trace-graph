@@ -2,8 +2,7 @@
 
 ## Local-First & Privacy Guarantees
 
-`trace-graph` follows the security policy of the
-[UseTrace-SI](https://github.com/UseTrace-SI) organization:
+`trace-graph` shares these guarantees with the Trace CLI and Trace Brain:
 
 - Trace redacts recognized secrets and `<private>...</private>` blocks using
   a per-install HMAC key (`~/.trace/redaction.key`) before writing to spool,
