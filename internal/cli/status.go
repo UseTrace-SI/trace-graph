@@ -67,7 +67,11 @@ func statusCmd() *cobra.Command {
 		case "ready":
 			fmt.Fprintln(w, "ready: the index matches the working tree")
 		case graph.FreshnessStale:
-			fmt.Fprintf(w, "stale: %d changed, %d added and %d removed source files since indexing; run trace-graph refresh\n", fresh.Changed, fresh.Added, fresh.Removed)
+			if fresh.Changed+fresh.Added+fresh.Removed == 0 && fresh.Reason != "" {
+				fmt.Fprintf(w, "stale: %s; run trace-graph refresh\n", fresh.Reason)
+			} else {
+				fmt.Fprintf(w, "stale: %d changed, %d added and %d removed source files since indexing; run trace-graph refresh\n", fresh.Changed, fresh.Added, fresh.Removed)
+			}
 			for _, path := range fresh.Paths {
 				fmt.Fprintf(w, "  %s\n", path)
 			}

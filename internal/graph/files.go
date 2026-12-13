@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unicode"
 )
 
@@ -78,8 +77,8 @@ func CochangeScope(ctx context.Context, repo string) (func(gitPath string) (stri
 	if err != nil {
 		return nil, fmt.Errorf("locating the Git working tree: %w", err)
 	}
-	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
-	top, prefix := lines[0], ""
+	lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n"), "\n")
+	top, prefix := filepath.FromSlash(lines[0]), ""
 	if len(lines) > 1 {
 		prefix = filepath.ToSlash(lines[1])
 	}
@@ -270,6 +269,53 @@ type sourceVisitor func(rel string, file *os.File) error
 // directory are skipped (Git itself treats them as deleted). The open cannot
 // escape the root, does not block on a FIFO swapped in after the check, and
 // must yield the same regular file that was checked.
+// hasAncestorGit reports whether dir or any ancestor directory contains a
+// .git entry (directory, linked worktree file, or submodule file).
+func hasAncestorGit(dir string) bool {
+	for current := dir; ; {
+		if _, err := os.Lstat(filepath.Join(current, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
+}
+
+// gitWorkTree locates the Git working-tree root and slash-normalized prefix
+// when root is a Git checkout or a subdirectory of one.
+func gitWorkTree(ctx context.Context, root string) (top, prefix string, ok bool, err error) {
+	_, directErr := os.Stat(filepath.Join(root, ".git"))
+	directGit := directErr == nil
+	if !directGit && !os.IsNotExist(directErr) {
+		return "", "", false, directErr
+	}
+	if !directGit && !hasAncestorGit(root) {
+		return "", "", false, nil
+	}
+	out, revErr := revisionOutput(ctx, root, 8192, "rev-parse", "--show-toplevel", "--show-prefix")
+	if revErr != nil {
+		if ctx.Err() != nil {
+			return "", "", false, ctx.Err()
+		}
+		if directGit {
+			return "", "", false, fmt.Errorf("locating the Git working tree: %w", revErr)
+		}
+		return "", "", false, nil
+	}
+	lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n"), "\n")
+	if len(lines) == 0 || lines[0] == "" {
+		return "", "", false, nil
+	}
+	top = filepath.FromSlash(lines[0])
+	if len(lines) > 1 {
+		prefix = filepath.ToSlash(lines[1])
+	}
+	return top, prefix, true, nil
+}
+
 func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, readConfigs func(tsAliasInventory, tsConfigReader) error) error {
 	policy, err := readProjectPolicy(root)
 	if err != nil {
@@ -279,13 +325,39 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 	if err != nil {
 		return err
 	}
+	top, prefix, inGit, err := gitWorkTree(ctx, root)
+	if err != nil {
+		return err
+	}
+	if inGit && prefix != "" {
+		topPolicy, err := readProjectPolicy(top)
+		if err != nil {
+			return err
+		}
+		topIgnored, err := parseProjectExclusions(topPolicy)
+		if err != nil {
+			return err
+		}
+		if len(topPolicy) > 0 {
+			combined := make([]byte, 0, len(policy)+1+len(topPolicy))
+			combined = append(combined, policy...)
+			combined = append(combined, '\n')
+			combined = append(combined, topPolicy...)
+			policy = combined
+		}
+		subIgnored := ignored
+		ignored = func(rel string) bool {
+			slashed := filepath.ToSlash(rel)
+			return subIgnored(slashed) || topIgnored(prefix+slashed)
+		}
+	}
 	anchor, err := os.OpenRoot(root)
 	if err != nil {
 		return err
 	}
 	defer anchor.Close()
 	var paths []string
-	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+	if inGit {
 		cmd := localGitCommand(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 		var output sourceListBuffer
 		cmd.Stdout = &output
@@ -295,8 +367,6 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 			return fmt.Errorf("listing repository sources: %w", err)
 		}
 		paths = strings.Split(string(out), "\x00")
-	} else if !os.IsNotExist(err) {
-		return err
 	} else {
 		output := &outputFilter{root: root}
 		if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
@@ -310,7 +380,8 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 			if err != nil {
 				return err
 			}
-			if rel != "." && (excludedSource(rel) || output.excluded(rel, entry.IsDir()) || ignored(rel)) {
+			slashed := filepath.ToSlash(rel)
+			if rel != "." && (excludedSource(slashed) || output.excluded(rel, entry.IsDir()) || ignored(slashed)) {
 				if entry.IsDir() {
 					return filepath.SkipDir
 				}
@@ -359,8 +430,8 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 		if filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(filepath.ToSlash(rel), "../") {
 			return fmt.Errorf("source path is outside repository")
 		}
-		allowed := !excludedSource(rel) && !ignored(rel)
 		name := filepath.ToSlash(rel)
+		allowed := !excludedSource(name) && !ignored(name)
 		inventory[name] = allowed
 		if !allowed || !supportedFile(strings.ToLower(filepath.Ext(rel))) {
 			if isTSModuleFile(name) {
@@ -436,7 +507,7 @@ func openRegularSource(anchor *os.Root, rel string) (*os.File, error) {
 		if !expected.Mode().IsRegular() {
 			return nil, nil
 		}
-		file, err := anchor.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		file, err := anchor.OpenFile(rel, openReadOnlyFlags, 0)
 		if os.IsNotExist(err) {
 			return nil, nil
 		}

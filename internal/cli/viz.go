@@ -215,7 +215,7 @@ func vizCmd() *cobra.Command {
 			if err := os.MkdirAll(filepath.Dir(out), 0700); err != nil {
 				return err
 			}
-			if err := os.WriteFile(out, []byte(text), 0600); err != nil {
+			if err := writeFileAtomic(out, []byte(text), 0600); err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "wrote %s (%s diagram, %d nodes, %d edges, truncated %v)\n", out, format, len(data.Nodes), len(data.Edges), truncated)
@@ -229,7 +229,7 @@ func vizCmd() *cobra.Command {
 			return err
 		}
 		html := strings.Replace(vizTemplate, "__DATA__", string(payload), 1)
-		if err := os.WriteFile(output, []byte(html), 0600); err != nil {
+		if err := writeFileAtomic(output, []byte(html), 0600); err != nil {
 			return err
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "wrote %s (%d nodes, %d edges)\n", output, len(data.Nodes), len(data.Edges))

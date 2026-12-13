@@ -2,7 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -164,5 +166,64 @@ func TestContextSemanticLargeIndexIsBounded(t *testing.T) {
 	}
 	if len(got.Symbols) == 0 || len(got.Symbols) > 5 {
 		t.Fatalf("semantic scan returned %d symbols", len(got.Symbols))
+	}
+}
+
+func TestContextPunctuationOnlyQuery(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	path := filepath.Join(t.TempDir(), "graph.db")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package p\nfunc Alpha(){}\nfunc Beta(){}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runContextCLI(t, root, path, "refresh")
+
+	for _, args := range [][]string{
+		{"context", "--query", "!!!"},
+		{"context", "--query", "()[]{}"},
+		{"context", "--query", "___"},
+		{"context", "--semantic", "--query", "!!!"},
+	} {
+		var got codeContext
+		out := runContextCLI(t, root, path, args...)
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("%v: invalid json: %v (%s)", args, err, out)
+		}
+		if got.Status != "ready" || len(got.Symbols) != 0 || len(got.Relations) != 0 {
+			t.Fatalf("%v: expected empty ready context, got %+v", args, got)
+		}
+	}
+
+	// Empty query still lists symbols in file/line order.
+	var all codeContext
+	if err := json.Unmarshal(runContextCLI(t, root, path, "context"), &all); err != nil || all.Status != "ready" || len(all.Symbols) != 2 {
+		t.Fatalf("empty query context: %+v %v", all, err)
+	}
+}
+
+func TestNewerSchemaRejectedByReadAndContext(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	path := filepath.Join(t.TempDir(), "graph.db")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package p\nfunc Alpha(){}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runContextCLI(t, root, path, "refresh")
+
+	db, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version=%d", store.SchemaVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	if rdb, err := openReadIndex(path); !errors.Is(err, store.ErrNewerSchema) {
+		if rdb != nil {
+			rdb.Close()
+		}
+		t.Fatalf("openReadIndex: expected ErrNewerSchema, got %v", err)
+	}
+	if _, err := codeContextFor(context.Background(), path, root, "", "Alpha", 10, false); !errors.Is(err, store.ErrNewerSchema) {
+		t.Fatalf("codeContextFor: expected ErrNewerSchema, got %v", err)
 	}
 }

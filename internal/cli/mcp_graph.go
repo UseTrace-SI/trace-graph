@@ -217,6 +217,9 @@ func (s *mcpServer) query(ctx context.Context, _ *mcp.CallToolRequest, in mcpQue
 		return nil, mcpSymbolsOutput{}, err
 	}
 	defer db.Close()
+	if err := requireRepoState(ctx, db, s.repo); err != nil {
+		return nil, mcpSymbolsOutput{}, err
+	}
 	symbols, err := querySymbols(ctx, db, s.repo, in.Query, in.Where, limit+1)
 	if err != nil {
 		return nil, mcpSymbolsOutput{}, err

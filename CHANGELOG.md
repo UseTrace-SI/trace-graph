@@ -38,11 +38,10 @@ bundle's.
 - **Dead-code exclusions.** `inspect dead-code --exclude GLOB` skips files
   by glob or directory prefix.
 
-## [0.0.1] - Unreleased
+## [0.0.1] - 2026-12-09
 
-Not yet released. This section describes what 0.0.1 contains and will get
-its date when the bundle is published. Earlier builds were distributed
-without a changelog.
+First public release in the coordinated 0.0.1 bundle. Earlier builds were
+distributed without a changelog.
 
 ### Added
 
@@ -51,7 +50,7 @@ without a changelog.
   `dispatch`) into a local SQLite database, with every relationship labelled
   by how it was resolved (`typed`, `lexical`, `scip`, `module`, `dynamic`,
   `unresolved`).
-- **Analyzers.** A pure-Go default analyzer (`inventory-v16`) for 34
+- **Analyzers.** A pure-Go default analyzer (`inventory-v17`) for 34
   languages: package-wide `go/types` checking for Go; declaration-aware
   lexical analysis for TypeScript, JavaScript, Python, Rust and Java,
   including `tsconfig.json` path aliases and HTTP routes; line-level

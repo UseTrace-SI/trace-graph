@@ -49,7 +49,11 @@ type repoMap struct {
 // rounded up. It is deterministic; the budget is enforced against this
 // estimate, not a model tokenizer.
 func estimateTokens(text string) int {
-	return (len(text) + 3) / 4
+	return estimateTokensLen(len(text))
+}
+
+func estimateTokensLen(bytes int) int {
+	return (bytes + 3) / 4
 }
 
 func mapCmd() *cobra.Command {
@@ -201,24 +205,27 @@ func repoMapFor(ctx context.Context, db *sql.DB, repo string, tokens int) (repoM
 
 	var b strings.Builder
 	for _, f := range files {
+		entries := byFile[f.file]
 		header := f.file + ":\n"
-		if estimateTokens(b.String()+header) > tokens {
+		if len(entries) == 0 || estimateTokensLen(b.Len()+len(header)) > tokens {
 			out.OmittedFiles++
-			out.OmittedSymbols += len(byFile[f.file])
+			out.OmittedSymbols += len(entries)
 			continue
 		}
-		b.WriteString(header)
+		var sec strings.Builder
+		sec.WriteString(header)
 		section := mapFile{File: f.file, Symbols: []mapSymbol{}, Score: f.score}
-		for _, e := range byFile[f.file] {
+		for _, e := range entries {
 			line := fmt.Sprintf("  %s %s\n", e.sym.Kind, e.sym.Name)
-			if estimateTokens(b.String()+line) > tokens {
+			if estimateTokensLen(b.Len()+sec.Len()+len(line)) > tokens {
 				out.OmittedSymbols++
 				continue
 			}
-			b.WriteString(line)
+			sec.WriteString(line)
 			section.Symbols = append(section.Symbols, e.sym)
 		}
 		if len(section.Symbols) > 0 {
+			b.WriteString(sec.String())
 			out.Files = append(out.Files, section)
 			out.Symbols += len(section.Symbols)
 		} else {

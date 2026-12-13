@@ -65,6 +65,60 @@ func TestRepoMapFitsEveryBudget(t *testing.T) {
 	}
 }
 
+func TestRepoMapOmitsOrphanEmptyFileHeaders(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(t.TempDir(), "graph.db")
+	files := map[string]string{
+		"a.go": "package p\nfunc Short() { VeryLongSymbolNameThatWillNotFitInTightBudget() }\n",
+		"b.go": "package p\nfunc VeryLongSymbolNameThatWillNotFitInTightBudget() {}\n",
+	}
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(src), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runContextCLI(t, root, dbFile, "refresh")
+	db, err := openReadIndex(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Sweep every small token budget including exact boundaries where a file
+	// header fits on its own but none of its symbols fit beneath it.
+	for tokens := 1; tokens <= 60; tokens++ {
+		out, err := repoMapFor(t.Context(), db, root, tokens)
+		if err != nil {
+			t.Fatalf("tokens=%d: %v", tokens, err)
+		}
+		if estimateTokens(out.Text) > tokens {
+			t.Fatalf("tokens=%d: exceeded budget (%d)", tokens, estimateTokens(out.Text))
+		}
+		if out.Symbols+out.OmittedSymbols != 2 {
+			t.Fatalf("tokens=%d: symbol accounting mismatch %+v", tokens, out)
+		}
+		lines := strings.Split(strings.TrimSuffix(out.Text, "\n"), "\n")
+		if out.Text == "" {
+			lines = nil
+		}
+		headers := 0
+		for i, line := range lines {
+			if !strings.HasPrefix(line, "  ") {
+				headers++
+				if i+1 >= len(lines) || !strings.HasPrefix(lines[i+1], "  ") {
+					t.Fatalf("tokens=%d: orphan empty header %q in map:\n%s", tokens, line, out.Text)
+				}
+			}
+		}
+		if headers != len(out.Files) {
+			t.Fatalf("tokens=%d: %d headers in text != %d files in report:\n%s", tokens, headers, len(out.Files), out.Text)
+		}
+	}
+}
+
 func TestRepoMapEmptyIndex(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

@@ -121,3 +121,46 @@ func TestRegressionLookupsDoNotWaitForIndexWriter(t *testing.T) {
 		}
 	}
 }
+
+func TestCompletionSkipsRepoAndDBInit(t *testing.T) {
+	missingRepo := filepath.Join(t.TempDir(), "does-not-exist")
+	missingDB := filepath.Join(t.TempDir(), "sub", "graph.db")
+	var out bytes.Buffer
+	cmd := newRoot()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--repo", missingRepo, "--db", missingDB, "completion", "bash"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("completion bash failed: %v (%s)", err, &out)
+	}
+	if _, err := os.Stat(missingDB); !os.IsNotExist(err) {
+		t.Fatalf("completion created DB: %v", err)
+	}
+}
+
+func TestLookupsRequireRepoStateInSharedDB(t *testing.T) {
+	indexedRepo, _ := filepath.EvalSymlinks(t.TempDir())
+	unindexedRepo, _ := filepath.EvalSymlinks(t.TempDir())
+	dbPath := filepath.Join(t.TempDir(), "shared.db")
+	if err := os.WriteFile(filepath.Join(indexedRepo, "main.go"), []byte("package p\nfunc Alpha(){}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runContextCLI(t, indexedRepo, dbPath, "refresh")
+
+	for _, args := range [][]string{
+		{"symbols"},
+		{"query", "Alpha"},
+		{"def", "Alpha"},
+		{"neighbors", "Alpha"},
+	} {
+		var out bytes.Buffer
+		cmd := newRoot()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(append([]string{"--repo", unindexedRepo, "--db", dbPath}, args...))
+		err := cmd.Execute()
+		if err == nil || !strings.Contains(err.Error(), "run trace-graph refresh") {
+			t.Fatalf("%v on unindexed repo: err=%v, want index unavailable error", args, err)
+		}
+	}
+}

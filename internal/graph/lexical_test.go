@@ -120,3 +120,28 @@ func TestRustCharLiteralWidth(t *testing.T) {
 		}
 	}
 }
+
+func TestClojureDefnClassifiedAsFunc(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := "(ns app.core)\n(defn parse-request [req] req)\n(defn- helper-fn [x] x)\n"
+	if err := os.WriteFile(filepath.Join(root, "core.clj"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"parse-request", "helper-fn"} {
+		var kind string
+		if err := db.QueryRow("SELECT kind FROM symbols WHERE repo=? AND name=?", root, name).Scan(&kind); err != nil || kind != "func" {
+			t.Fatalf("Clojure %s: kind=%q err=%v, want func", name, kind, err)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -217,8 +218,8 @@ func planAgentGuideWrite(path, guide string, forceOverwrite bool) (agentGuideWri
 
 // agentGuideBlock wraps guide in the markers with the file's line ending.
 func agentGuideBlock(guide, newline string) string {
-	body := strings.TrimRight(guide, "\n")
-	body = strings.ReplaceAll(body, "\r\n", "\n")
+	body := strings.ReplaceAll(guide, "\r\n", "\n")
+	body = strings.TrimRight(body, "\n")
 	lines := append([]string{agentGuideBegin}, strings.Split(body, "\n")...)
 	lines = append(lines, agentGuideEnd)
 	return strings.Join(lines, newline) + newline
@@ -246,11 +247,13 @@ func findAgentGuideBlock(text string) (start, end int, found bool, err error) {
 		start = lineStart
 	}
 	end = endMarker + len(agentGuideEnd)
+	tail := text[end:]
+	trimmed := strings.TrimLeft(tail, " \t")
 	switch {
-	case strings.HasPrefix(text[end:], "\r\n"):
-		end += 2
-	case strings.HasPrefix(text[end:], "\n"):
-		end++
+	case strings.HasPrefix(trimmed, "\r\n"):
+		end += len(tail) - len(trimmed) + 2
+	case strings.HasPrefix(trimmed, "\n"):
+		end += len(tail) - len(trimmed) + 1
 	}
 	return start, end, true, nil
 }
@@ -298,25 +301,31 @@ func diffRange(start, count int) string {
 }
 
 // writeFileAtomic replaces path with content through a temporary file in the
-// same directory, so a crash never leaves a truncated instruction file, and
-// keeps the given permission bits.
+// same directory, so a crash never leaves a truncated file, and preserves
+// the requested permission bits across Unix and Windows.
 func writeFileAtomic(path string, content []byte, mode fs.FileMode) (err error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
+	closed := false
 	defer func() {
 		if err != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
+			if !closed {
+				_ = tmp.Close()
+			}
+			_ = os.Remove(tmpName)
 		}
 	}()
 	if _, err = tmp.Write(content); err != nil {
 		return err
 	}
-	if err = tmp.Chmod(mode); err != nil {
-		return err
+	if runtime.GOOS != "windows" {
+		if err = tmp.Chmod(mode); err != nil {
+			return err
+		}
 	}
 	if err = tmp.Sync(); err != nil {
 		return err
@@ -324,5 +333,23 @@ func writeFileAtomic(path string, content []byte, mode fs.FileMode) (err error) 
 	if err = tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp.Name(), path)
+	closed = true
+	if err = os.Rename(tmpName, path); err != nil {
+		if runtime.GOOS == "windows" {
+			// On Windows, replacing an existing read-only file fails with
+			// ACCESS_DENIED. Clear read-only on an existing regular target
+			// and retry atomically without removing the target first.
+			if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
+				_ = os.Chmod(path, 0600)
+				err = os.Rename(tmpName, path)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if runtime.GOOS == "windows" {
+		_ = os.Chmod(path, mode)
+	}
+	return nil
 }

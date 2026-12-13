@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -61,5 +62,76 @@ func TestFreshnessCutShortIsUnknown(t *testing.T) {
 	f, err := CheckFreshness(ctx, r.root, r.db)
 	if err != nil || f.State != FreshnessUnknown || f.Reason == "" {
 		t.Fatalf("expired check: %+v %v", f, err)
+	}
+}
+
+func TestFreshnessDetectsTSConfigChanges(t *testing.T) {
+	r := newIncrementalRepo(t, map[string]string{
+		"tsconfig.json": `{"compilerOptions":{"baseUrl":".","paths":{"@/*":["src/*"]}}}`,
+		"src/util.ts":   "export function helper() { return 1 }\n",
+		"src/app.ts":    "import { helper } from '@/util'\nexport function run() { return helper() }\n",
+	})
+	check := func() Freshness {
+		t.Helper()
+		f, err := CheckFreshness(context.Background(), r.root, r.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	r.analyze()
+	if f := check(); f.State != FreshnessFresh {
+		t.Fatalf("initial freshness: %+v", f)
+	}
+
+	// Editing tsconfig.json alone (without touching any .ts file) must report stale.
+	r.write("tsconfig.json", `{"compilerOptions":{"baseUrl":".","paths":{"@/*":["lib/*"]}}}`)
+	if f := check(); f.State != FreshnessStale || !strings.Contains(f.Reason, "TypeScript") {
+		t.Fatalf("tsconfig.json edit did not trigger stale: %+v", f)
+	}
+	r.analyze()
+	if f := check(); f.State != FreshnessFresh {
+		t.Fatalf("after re-index following tsconfig edit: %+v", f)
+	}
+}
+
+func TestFreshnessDetectsGoDirectoryChanges(t *testing.T) {
+	if !goTypesEnabled {
+		t.Skip("no Go type pass in this build")
+	}
+	r := newIncrementalRepo(t, map[string]string{
+		".gitignore": "a/hidden_gen.go\n",
+		"go.mod":     "module m\n",
+		"a/a.go":     "package a\nfunc A() {}\n",
+		"main.go":    "package main\nimport \"m/a\"\nfunc Use() { a.A() }\n",
+	})
+	if out, err := exec.Command("git", "-C", r.root, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	check := func() Freshness {
+		t.Helper()
+		f, err := CheckFreshness(context.Background(), r.root, r.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	r.analyze()
+	if f := check(); f.State != FreshnessFresh {
+		t.Fatalf("initial freshness: %+v", f)
+	}
+	r.write("a/hidden_gen.go", "package a\nfunc Hidden() {}\n")
+	if f := check(); f.State != FreshnessStale || !strings.Contains(f.Reason, "Go package directories") {
+		t.Fatalf("added ignored Go file did not trigger stale: %+v", f)
+	}
+	r.analyze()
+	if f := check(); f.State != FreshnessFresh {
+		t.Fatalf("after re-index: %+v", f)
+	}
+	if err := os.Remove(filepath.Join(r.root, "a", "hidden_gen.go")); err != nil {
+		t.Fatal(err)
+	}
+	if f := check(); f.State != FreshnessStale {
+		t.Fatalf("removed ignored Go file did not trigger stale: %+v", f)
 	}
 }

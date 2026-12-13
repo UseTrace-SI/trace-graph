@@ -92,7 +92,7 @@ var symbolPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^\s*(?:fun|val|var)\s+([A-Za-z_][A-Za-z0-9_]*)`),
 	regexp.MustCompile(`(?m)^\s*module\s+([A-Za-z_][A-Za-z0-9_]*)`),
 	regexp.MustCompile(`(?m)^\s*defmodule\s+([A-Za-z_][A-Za-z0-9_]*)`),
-	regexp.MustCompile(`(?m)^\s*defn\s+([A-Za-z_][A-Za-z0-9_]*)`),
+	regexp.MustCompile(`(?m)^\s*\(?defn-?\s+([A-Za-z_][A-Za-z0-9_-]*)`),
 }
 
 const analyzerVersion = "inventory-v17"
@@ -290,9 +290,9 @@ func analyzeRegexFile(repo, rel, src string, out *fileBatch) (int, error) {
 				name := m[1]
 				visible := strings.TrimSpace(line)
 				kind := "symbol"
-				if strings.Contains(visible, "func ") || strings.Contains(visible, "def ") || strings.Contains(visible, "fn ") || strings.Contains(visible, "function ") || strings.Contains(visible, "fun ") {
+				if strings.Contains(visible, "func ") || strings.Contains(visible, "def ") || strings.Contains(visible, "fn ") || strings.Contains(visible, "function ") || strings.Contains(visible, "fun ") || strings.Contains(visible, "defn ") || strings.Contains(visible, "defn- ") {
 					kind = "func"
-				} else if strings.Contains(visible, "class ") || strings.Contains(visible, "interface ") || strings.Contains(visible, "enum ") || strings.Contains(visible, "type ") || strings.Contains(visible, "struct ") || strings.Contains(visible, "trait ") || strings.Contains(visible, "object ") || strings.Contains(visible, "protocol ") || strings.Contains(visible, "module ") || strings.Contains(visible, "defmodule ") || strings.Contains(visible, "defn ") {
+				} else if strings.Contains(visible, "class ") || strings.Contains(visible, "interface ") || strings.Contains(visible, "enum ") || strings.Contains(visible, "type ") || strings.Contains(visible, "struct ") || strings.Contains(visible, "trait ") || strings.Contains(visible, "object ") || strings.Contains(visible, "protocol ") || strings.Contains(visible, "module ") || strings.Contains(visible, "defmodule ") {
 					kind = "type"
 				}
 				id := rel + ":" + name + ":" + strconv.Itoa(i+1)

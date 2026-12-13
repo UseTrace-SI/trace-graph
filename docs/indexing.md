@@ -178,7 +178,7 @@ change source files.
   cleaned on upgrade.
 - Schema 6 adds per-file stat keys.
 
-A new analyzer version (`inventory-v16`, `treesitter-v10`) triggers one full
+A new analyzer version (`inventory-v17`, `treesitter-v10`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits

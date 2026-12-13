@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
+	"github.com/UseTrace-SI/trace-graph/internal/store"
 	"github.com/spf13/cobra"
 )
 
@@ -27,12 +28,20 @@ func openReadIndex(file string) (*sql.DB, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, fmt.Errorf("read index (run trace-graph refresh first): %w", err)
 	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(2000)"}
-	db, err := sql.Open("sqlite", u.String())
-	if err == nil {
-		db.SetMaxOpenConns(1)
+	dsn, err := store.SQLiteURI(path, url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(2000)"}})
+	if err != nil {
+		return nil, err
 	}
-	return db, err
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := store.CheckSchemaVersion(context.Background(), db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
 }
 
 type impactNode struct {
@@ -188,6 +197,10 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 		out.Truncated = true
 		out.DeadlineExceeded = true
 	}
+	kinds := "r.kind='call'"
+	if out.IncludeDispatch {
+		kinds = "r.kind IN ('call','dispatch')"
+	}
 	queue := []impactNode{{codeSymbol: out.Symbol}}
 	visited := map[string]bool{out.Symbol.ID: true}
 	for cursor := 0; cursor < len(queue); cursor++ {
@@ -196,6 +209,22 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 			return nil
 		}
 		current := queue[cursor]
+		if current.Distance >= depth || len(out.Nodes) >= limit {
+			if !out.Truncated {
+				more, err := hasUnvisitedFrontier(ctx, tx, repo, direction, kinds, queue[cursor:], visited)
+				if err != nil {
+					if ctx.Err() != nil {
+						deadline()
+						return nil
+					}
+					return err
+				}
+				if more {
+					out.Truncated = true
+				}
+			}
+			break
+		}
 		join, filter := "s.id=t.from_id", "t.to_id=?"
 		params := []any{repo, repo, current.ID}
 		if direction == "callees" {
@@ -206,10 +235,6 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 			params = []any{current.ID, repo, repo, current.ID, current.ID}
 		}
 		params = append(params, limit+1)
-		kinds := "r.kind='call'"
-		if out.IncludeDispatch {
-			kinds = "r.kind IN ('call','dispatch')"
-		}
 		// Start from the current symbol's edges. Without a fixed join order,
 		// SQLite can scan every relation in the repository for each BFS node.
 		q := `SELECT DISTINCT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048)
@@ -239,9 +264,9 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 			if visited[s.ID] {
 				continue
 			}
-			if current.Distance >= depth || len(out.Nodes) >= limit {
+			if len(out.Nodes) >= limit {
 				out.Truncated = true
-				continue
+				break
 			}
 			visited[s.ID] = true
 			n := impactNode{codeSymbol: s, Distance: current.Distance + 1, Via: current.ID}
@@ -260,8 +285,64 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 		if count > limit {
 			out.Truncated = true
 		}
+		if out.Truncated && len(out.Nodes) >= limit {
+			break
+		}
 	}
 	return nil
+}
+
+// hasUnvisitedFrontier checks whether any node in frontier has at least one
+// unvisited neighbor in the requested direction using indexed LIMIT 1 queries,
+// avoiding full scans across every frontier node once depth or limit is hit.
+func hasUnvisitedFrontier(ctx context.Context, tx *sql.Tx, repo, direction, kinds string, frontier []impactNode, visited map[string]bool) (bool, error) {
+	if len(frontier) == 0 {
+		return false, nil
+	}
+	visitedIDs := make([]any, 0, len(visited))
+	for id := range visited {
+		visitedIDs = append(visitedIDs, id)
+	}
+	notIn := "?" + strings.Repeat(",?", len(visitedIDs)-1)
+	probe := func(join, col string) (bool, error) {
+		const chunk = 200
+		for start := 0; start < len(frontier); start += chunk {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			batch := frontier[start:min(start+chunk, len(frontier))]
+			in := "?" + strings.Repeat(",?", len(batch)-1)
+			args := make([]any, 0, 2+len(batch)+len(visitedIDs))
+			args = append(args, repo, repo)
+			for _, n := range batch {
+				args = append(args, n.ID)
+			}
+			args = append(args, visitedIDs...)
+			q := `SELECT 1 FROM relation_targets t CROSS JOIN relations r ON r.id=t.relation_id CROSS JOIN symbols s ON ` + join +
+				` WHERE r.repo=? AND s.repo=? AND t.to_id IS NOT NULL AND ` + kinds +
+				` AND ` + col + ` IN (` + in + `) AND s.id NOT IN (` + notIn + `) LIMIT 1`
+			var one int
+			err := tx.QueryRowContext(ctx, q, args...).Scan(&one)
+			if err == nil {
+				return true, nil
+			}
+			if err != sql.ErrNoRows {
+				return false, err
+			}
+		}
+		return false, nil
+	}
+	if direction == "callers" || direction == "both" {
+		if found, err := probe("s.id=t.from_id", "t.to_id"); err != nil || found {
+			return found, err
+		}
+	}
+	if direction == "callees" || direction == "both" {
+		if found, err := probe("s.id=t.to_id", "t.from_id"); err != nil || found {
+			return found, err
+		}
+	}
+	return false, nil
 }
 
 func countGroups(ctx context.Context, db *sql.DB, query string, args ...any) (map[string]int, error) {

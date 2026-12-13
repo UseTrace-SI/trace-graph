@@ -3,8 +3,10 @@ package cli
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"runtime"
 	"runtime/debug"
+	"strings"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
 	"github.com/spf13/cobra"
@@ -31,13 +33,26 @@ type buildInfo struct {
 
 var readBuildInfo = debug.ReadBuildInfo
 
+var pseudoVersionRe = regexp.MustCompile(`(?:^|-|\.)\d{14}-[0-9a-f]{12}$`)
+
+// isReleaseModuleVersion reports whether a Go module version from
+// debug.BuildInfo is a clean release or pre-release tag rather than
+// "(devel)", a VCS pseudo-version, or a "+dirty" working-tree stamp.
+func isReleaseModuleVersion(v string) bool {
+	if v == "" || v == "(devel)" || strings.HasSuffix(v, "+dirty") {
+		return false
+	}
+	base, _, _ := strings.Cut(v, "+")
+	return !pseudoVersionRe.MatchString(base)
+}
+
 func currentBuild() buildInfo {
 	info := buildInfo{Version: Version, GoVersion: runtime.Version(), Platform: runtime.GOOS + "/" + runtime.GOARCH}
 	bi, ok := readBuildInfo()
 	if !ok {
 		return info
 	}
-	if info.Version == "dev" && bi.Main.Version != "" && bi.Main.Version != "(devel)" {
+	if info.Version == "dev" && isReleaseModuleVersion(bi.Main.Version) {
 		info.Version = bi.Main.Version
 	}
 	for _, setting := range bi.Settings {
