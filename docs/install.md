@@ -90,9 +90,9 @@ every source file instead of skipping unchanged ones by their stat key.
 ## Building from a clone
 
 Requirements: Go 1.26 or newer, and `git` at run time for Git checkouts. The
-module's `toolchain` directive selects Go 1.27.4; with the default
+module's `toolchain` directive selects Go 1.27.5; with the default
 `GOTOOLCHAIN=auto` the `go` command downloads that toolchain when the local
-one is older. CI and the bundle build use Go 1.27.4.
+one is older. CI and the bundle build use Go 1.27.5.
 
 ```sh
 git clone https://github.com/UseTrace-SI/trace-graph.git
