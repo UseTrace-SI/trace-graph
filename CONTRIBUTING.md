@@ -6,7 +6,7 @@ a change. The commands are the ones CI runs
 
 ## Setup
 
-- Go 1.26 or newer. The module's `toolchain` line selects Go 1.27.4, which is
+- Go 1.26 or newer. The module's `toolchain` line selects Go 1.27.5, which is
   what CI uses; the `go` command downloads it when your local Go is older.
 - `git`.
 - A C compiler, only for the Tree-sitter build and its tests.

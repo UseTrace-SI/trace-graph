@@ -67,7 +67,7 @@ one. There is no Windows installer or Windows bundle; see
 ### From a clone
 
 Requires Go 1.26 or newer and, for indexing Git checkouts, `git`. The module
-selects toolchain `go1.27.4`, which the `go` command downloads on its own when
+selects toolchain `go1.27.5`, which the `go` command downloads on its own when
 the local one is older.
 
 ```sh
