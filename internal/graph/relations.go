@@ -5,8 +5,8 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -66,18 +66,38 @@ func resolveCalls(ctx context.Context, tx *sql.Tx, repo string) error {
 }
 
 func moduleName(repo string) string {
-	f, err := os.Open(filepath.Join(repo, "go.mod"))
+	anchor, err := os.OpenRoot(repo)
 	if err != nil {
 		return ""
 	}
+	defer anchor.Close()
+	f, err := openRegularSource(anchor, "go.mod")
+	if err != nil || f == nil {
+		return ""
+	}
 	defer f.Close()
-	var b [4096]byte
-	n, _ := f.Read(b[:])
-	return moduleFromText(b[:n])
+	data, err := io.ReadAll(io.LimitReader(f, 65536))
+	if err != nil {
+		return ""
+	}
+	return moduleFromText(data)
+}
+
+func stripLineComment(line string) string {
+	inQuote := false
+	for i := 0; i < len(line); i++ {
+		if line[i] == '"' {
+			inQuote = !inQuote
+		} else if !inQuote && line[i] == '/' && i+1 < len(line) && line[i+1] == '/' {
+			return line[:i]
+		}
+	}
+	return line
 }
 
 func moduleFromText(data []byte) string {
 	for _, line := range strings.Split(string(data), "\n") {
+		line = stripLineComment(line)
 		fields := strings.Fields(line)
 		if len(fields) == 2 && fields[0] == "module" {
 			return strings.Trim(fields[1], `"`)
@@ -224,8 +244,9 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 		if b[i] == '\'' || b[i] == '"' || b[i] == '`' {
 			start := i
 			quote := b[i]
+			goRaw := lang == "go" && quote == '`'
 			width := 1
-			if i+2 < len(b) && b[i+1] == quote && b[i+2] == quote {
+			if !goRaw && i+2 < len(b) && b[i+1] == quote && b[i+2] == quote {
 				width = 3
 			}
 			for j := 0; j < width; j++ {
@@ -233,7 +254,7 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				i++
 			}
 			for i < len(b) {
-				if b[i] == '\\' {
+				if !goRaw && b[i] == '\\' {
 					literal(i)
 					i++
 					if i < len(b) {

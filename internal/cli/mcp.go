@@ -32,6 +32,8 @@ var (
 // shortened from the end, with truncated set, until the result fits.
 const maxMCPBytes = 64 << 10
 
+const mcpServerInstructions = "trace-graph serves a local SQLite code map of the repository: symbols, definitions (graph_def), direct callers (graph_neighbors), transitive call-graph impact (graph_impact), bounded code context (graph_context), co-changing files (graph_cochange), dead code (graph_dead_code), boundaries (graph_boundaries), structural complexity (graph_complexity), diagrams (graph_diagram), filtered queries (graph_query), and token-budgeted repository maps (graph_map). Lookup tools are read-only and never guess unresolved targets. Check each result's freshness field and call graph_refresh when freshness.state is stale or missing_index."
+
 func mcpCmd() *cobra.Command {
 	var autoRefresh bool
 	cmd := &cobra.Command{Use: "mcp", Short: "Serve code map tools over MCP (stdio)", Args: cobra.NoArgs, Long: `Serve the code map of --repo to an MCP client over stdin/stdout.
@@ -72,7 +74,9 @@ func newMCPServer(repo, db string) *mcp.Server {
 
 func newMCPServerOptions(repo, db string, options mcpOptions) *mcp.Server {
 	s := &mcpServer{repo: repo, db: db, options: options}
-	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: buildVersion()}, nil)
+	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: buildVersion()}, &mcp.ServerOptions{
+		Instructions: mcpServerInstructions,
+	})
 	readOnly := func(title string) *mcp.ToolAnnotations {
 		closed := false
 		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closed}
@@ -148,7 +152,15 @@ func (s *mcpServer) prepare(ctx context.Context) *graph.Freshness {
 	if !s.options.autoRefresh || (fresh.State != graph.FreshnessStale && fresh.State != graph.FreshnessMissing) {
 		return fresh
 	}
-	if _, err := s.runRefresh(ctx, mcpRefreshTimeout); err != nil {
+	s.refreshing.Lock()
+	defer s.refreshing.Unlock()
+	// Re-check freshness under the lock so concurrent lookups waiting
+	// behind a completed refresh do not trigger redundant re-indexing.
+	fresh = s.freshness(ctx)
+	if fresh.State != graph.FreshnessStale && fresh.State != graph.FreshnessMissing {
+		return fresh
+	}
+	if _, err := s.runRefreshLocked(ctx, mcpRefreshTimeout); err != nil {
 		fresh.Reason = "automatic refresh failed: " + err.Error()
 		return fresh
 	}
@@ -158,6 +170,10 @@ func (s *mcpServer) prepare(ctx context.Context) *graph.Freshness {
 func (s *mcpServer) runRefresh(ctx context.Context, budget time.Duration) (graph.Report, error) {
 	s.refreshing.Lock()
 	defer s.refreshing.Unlock()
+	return s.runRefreshLocked(ctx, budget)
+}
+
+func (s *mcpServer) runRefreshLocked(ctx context.Context, budget time.Duration) (graph.Report, error) {
 	defer s.forgetFreshness()
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -259,6 +275,9 @@ func (s *mcpServer) search(ctx context.Context, _ *mcp.CallToolRequest, in mcpSe
 		return nil, mcpSymbolsOutput{}, err
 	}
 	defer db.Close()
+	if err := requireRepoState(ctx, db, s.repo); err != nil {
+		return nil, mcpSymbolsOutput{}, err
+	}
 	symbols, ok, err := searchSymbols(ctx, db, s.repo, in.Query, path, limit+1)
 	if err != nil {
 		return nil, mcpSymbolsOutput{}, err
@@ -294,6 +313,9 @@ func (s *mcpServer) def(ctx context.Context, _ *mcp.CallToolRequest, in mcpNameI
 		return nil, mcpSymbolsOutput{}, err
 	}
 	defer db.Close()
+	if err := requireRepoState(ctx, db, s.repo); err != nil {
+		return nil, mcpSymbolsOutput{}, err
+	}
 	defs, err := lookupDefinitions(ctx, db, s.repo, in.Name, limit+1)
 	if err != nil {
 		return nil, mcpSymbolsOutput{}, err
@@ -333,6 +355,9 @@ func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mc
 		return nil, mcpNeighborsOutput{}, err
 	}
 	defer db.Close()
+	if err := requireRepoState(ctx, db, s.repo); err != nil {
+		return nil, mcpNeighborsOutput{}, err
+	}
 	result, err := lookupNeighbors(ctx, db, s.repo, in.Symbol, limit+1)
 	if err != nil {
 		return nil, mcpNeighborsOutput{}, err

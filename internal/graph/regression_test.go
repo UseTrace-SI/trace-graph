@@ -3,6 +3,7 @@ package graph
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -118,5 +119,53 @@ func TestRegressionIndexRollsBackDatabaseFailure(t *testing.T) {
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM symbols WHERE name='Old'").Scan(&n); err != nil || n != 1 {
 		t.Fatalf("old index lost: %d %v", n, err)
+	}
+}
+
+func TestMaskSpansGoRawBacktickEndingWithBackslash(t *testing.T) {
+	// Go raw string `foo\` ends at the second backtick; the trailing backslash
+	// does NOT escape it. By contrast, interpreted string "foo\\" has an
+	// escaped backslash before its closing quote.
+	src := "package p\nconst a = `foo\\`\nfunc AfterRaw() {}\nconst b = \"foo\\\\\"\nfunc AfterDouble() {}\n"
+	masked, spans := maskSpans("go", src, false, true)
+	if !strings.Contains(masked, "func AfterRaw() {}") {
+		t.Fatalf("Go raw string with trailing backslash masked following code:\n%s", masked)
+	}
+	if !strings.Contains(masked, "func AfterDouble() {}") {
+		t.Fatalf("Go interpreted string with escaped backslash masked following code:\n%s", masked)
+	}
+	rawStart := strings.Index(src, "`foo\\`")
+	if gotEnd := spans[rawStart]; gotEnd != rawStart+len("`foo\\`") {
+		t.Fatalf("Go raw string span = [%d:%d], want [%d:%d]", rawStart, gotEnd, rawStart, rawStart+len("`foo\\`"))
+	}
+	dblStart := strings.Index(src, `"foo\\"`)
+	if gotEnd := spans[dblStart]; gotEnd != dblStart+len(`"foo\\"`) {
+		t.Fatalf("Go double-quoted string span = [%d:%d], want [%d:%d]", dblStart, gotEnd, dblStart, dblStart+len(`"foo\\"`))
+	}
+
+	// JavaScript template literals DO honor backslash escaping inside backticks.
+	jsSrc := "const t = `foo\\` still template`;\nfunction afterJS() {}\n"
+	jsMasked, _ := maskSpans("javascript", jsSrc, false, false)
+	if strings.Contains(jsMasked, "still template") {
+		t.Fatalf("JS escaped backtick ended template literal early:\n%s", jsMasked)
+	}
+	if !strings.Contains(jsMasked, "function afterJS() {}") {
+		t.Fatalf("JS template literal masked code after closing backtick:\n%s", jsMasked)
+	}
+}
+
+func TestModuleFromTextStripsInlineComments(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want string
+	}{
+		{"module example.com/app // inline comment\ngo 1.26\n", "example.com/app"},
+		{"module \"example.com/quoted\" // trailing\n", "example.com/quoted"},
+		{"module example.com/nospace//comment\n", "example.com/nospace"},
+		{"// module example.com/ignored\nmodule example.com/real\r\n", "example.com/real"},
+	} {
+		if got := moduleFromText([]byte(tc.text)); got != tc.want {
+			t.Errorf("moduleFromText(%q) = %q, want %q", tc.text, got, tc.want)
+		}
 	}
 }

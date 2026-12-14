@@ -2,7 +2,9 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -130,4 +132,63 @@ func TestRegressionPerFileRelationDeleteUsesIndex(t *testing.T) {
 	if len(plan) == 0 || !strings.HasPrefix(plan[0], "SEARCH relations ") || !strings.Contains(plan[0], "(repo=? AND file=?)") {
 		t.Fatalf("per-file relation delete is not an indexed search: %q", plan)
 	}
+}
+
+func TestErrNewerSchemaRejectedWithoutMutation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "future.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(fmt.Sprintf("INSERT INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES('keep','repo','f.go','Keep','func',1,'func Keep()','keep'); PRAGMA user_version=%d", SchemaVersion+1)); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	if reopened, err := Open(path); !errors.Is(err, ErrNewerSchema) {
+		if reopened != nil {
+			reopened.Close()
+		}
+		t.Fatalf("expected ErrNewerSchema, got %v", err)
+	}
+
+	// Verify the newer database was neither downgraded nor mutated.
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var ver, count int
+	if err := raw.QueryRow("PRAGMA user_version").Scan(&ver); err != nil || ver != SchemaVersion+1 {
+		t.Fatalf("user_version altered: %d %v", ver, err)
+	}
+	if err := raw.QueryRow("SELECT count(*) FROM symbols WHERE id='keep'").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("sentinel row altered: %d %v", count, err)
+	}
+}
+
+func TestSQLiteURICrossPlatformFormatting(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		query string
+		want  string
+	}{
+		{"/tmp/my project/a#1?b%2/graph.db", "mode=ro", "file:///tmp/my%20project/a%231%3Fb%252/graph.db?mode=ro"},
+		{`C:\Users\Alice Smith\proj#1\graph.db`, "mode=ro", "file:///C:/Users/Alice%20Smith/proj%231/graph.db?mode=ro"},
+		{`\\server\share\my dir\graph.db`, "mode=ro", "file:////server/share/my%20dir/graph.db?mode=ro"},
+	} {
+		if got := formatSQLiteFileURI(tc.path, tc.query); got != tc.want {
+			t.Errorf("formatSQLiteFileURI(%q, %q) = %q, want %q", tc.path, tc.query, got, tc.want)
+		}
+	}
+	// Real open with spaces and URI-reserved characters in the path.
+	specialDir := filepath.Join(t.TempDir(), "my repo #1?%2")
+	if err := os.MkdirAll(specialDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(filepath.Join(specialDir, "graph.db"))
+	if err != nil {
+		t.Fatalf("Open special path: %v", err)
+	}
+	db.Close()
 }

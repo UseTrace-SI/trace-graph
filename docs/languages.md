@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v16`) | Tree-sitter build (`treesitter-v10`) |
+| Language (extensions) | Default build (`inventory-v17`) | Tree-sitter build (`treesitter-v10`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |

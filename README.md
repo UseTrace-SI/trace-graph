@@ -88,7 +88,7 @@ CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
 This needs a C compiler, because the Tree-sitter grammars are C. The two
 builds are different analyzers, not a superset of each other:
 
-| | Default build (`inventory-v16`) | `-tags treesitter` (`treesitter-v10`) |
+| | Default build (`inventory-v17`) | `-tags treesitter` (`treesitter-v10`) |
 | --- | --- | --- |
 | Toolchain | pure Go | cgo and a C compiler |
 | Languages | 34 (see below) | Go, Python, JavaScript, TypeScript, Rust, Java, C, C++, Ruby |

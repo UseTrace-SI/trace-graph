@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
+	"github.com/UseTrace-SI/trace-graph/internal/store"
 	"github.com/spf13/cobra"
 )
 
@@ -98,16 +99,19 @@ func codeContextFor(ctx context.Context, dbFile, repo, path, query string, limit
 	} else if err != nil {
 		return codeContext{}, err
 	}
-	abs, err := filepath.Abs(dbFile)
+	dsn, err := store.SQLiteURI(dbFile, url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(2000)"}})
 	if err != nil {
 		return codeContext{}, err
 	}
-	u := url.URL{Scheme: "file", Path: abs, RawQuery: "mode=ro"}
-	db, err := sql.Open("sqlite", u.String())
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return codeContext{}, err
 	}
 	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := store.CheckSchemaVersion(ctx, db); err != nil {
+		return codeContext{}, err
+	}
 	var exists int
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='repo_state'").Scan(&exists); err != nil {
 		return codeContext{}, err
@@ -124,47 +128,50 @@ func codeContextFor(ctx context.Context, dbFile, repo, path, query string, limit
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	if semantic && strings.TrimSpace(query) != "" {
+	trimmedQuery := strings.TrimSpace(query)
+	if semantic && trimmedQuery != "" {
 		symbols, err := semanticSymbols(ctx, db, repo, query, path, limit)
 		if err != nil {
 			return codeContext{}, err
 		}
 		out.Symbols = append(out.Symbols, symbols...)
-	} else {
+	} else if trimmedQuery != "" {
 		// FTS and path filters are applied together; a supplied --path
-		// must not silently discard --query.
+		// must not silently discard --query. Punctuation-only queries have
+		// no searchable tokens and match nothing cleanly without erroring.
 		symbols, ok, err := searchSymbols(ctx, db, repo, query, path, limit)
 		if err != nil {
 			return codeContext{}, err
 		}
-		if !ok {
-			q := `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM symbols s WHERE s.repo=?`
-			args := []any{repo}
-			if path != "" {
-				q += ` AND s.file=?`
-				args = append(args, path)
-			}
-			q += ` ORDER BY s.file,s.line,s.id LIMIT ?`
-			args = append(args, limit)
-			rows, err := db.QueryContext(ctx, q, args...)
-			if err != nil {
-				return codeContext{}, err
-			}
-			for rows.Next() {
-				var item codeSymbol
-				if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.Signature); err != nil {
-					rows.Close()
-					return codeContext{}, err
-				}
-				symbols = append(symbols, item)
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return codeContext{}, err
-			}
+		if ok {
+			out.Symbols = append(out.Symbols, symbols...)
 		}
-		out.Symbols = append(out.Symbols, symbols...)
+	} else {
+		q := `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM symbols s WHERE s.repo=?`
+		args := []any{repo}
+		if path != "" {
+			q += ` AND s.file=?`
+			args = append(args, path)
+		}
+		q += ` ORDER BY s.file,s.line,s.id LIMIT ?`
+		args = append(args, limit)
+		rows, err := db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return codeContext{}, err
+		}
+		for rows.Next() {
+			var item codeSymbol
+			if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.Signature); err != nil {
+				rows.Close()
+				return codeContext{}, err
+			}
+			out.Symbols = append(out.Symbols, item)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return codeContext{}, err
+		}
 	}
 	// Include callers and outgoing relationships for the selected symbols.
 	if ctx.Err() == nil && len(out.Symbols) > 0 {

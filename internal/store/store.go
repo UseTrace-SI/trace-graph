@@ -7,24 +7,67 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/ident"
 	_ "modernc.org/sqlite"
 )
 
+// ErrNewerSchema is returned when an index database has a higher PRAGMA
+// user_version than this binary supports.
+var ErrNewerSchema = errors.New("index was created by a newer version of trace-graph")
+
+// SQLiteURI builds a cross-platform SQLite DSN for path with query options.
+// File paths are normalized to a file:/// URI with forward slashes and
+// percent-encoded special characters so Windows drive paths, UNC paths,
+// spaces, '#', '?' and '%' work cleanly on every platform.
+func SQLiteURI(path string, options url.Values) (string, error) {
+	rawQuery := options.Encode()
+	if path == ":memory:" {
+		if rawQuery == "" {
+			return path, nil
+		}
+		return path + "?" + rawQuery, nil
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return formatSQLiteFileURI(filepath.ToSlash(absolute), rawQuery), nil
+}
+
+func formatSQLiteFileURI(path, rawQuery string) string {
+	slashed := strings.ReplaceAll(path, "\\", "/")
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := url.URL{Scheme: "file", Path: slashed, RawQuery: rawQuery}
+	return u.String()
+}
+
+// CheckSchemaVersion verifies that db's PRAGMA user_version does not exceed
+// SchemaVersion, failing with ErrNewerSchema when opened by an older binary.
+func CheckSchemaVersion(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version > SchemaVersion {
+		return fmt.Errorf("%w (schema version %d, supported %d); upgrade trace-graph", ErrNewerSchema, version, SchemaVersion)
+	}
+	return nil
+}
+
 func Open(path string) (*sql.DB, error) {
 	// Imports read fingerprints before writing. Reserve the writer at BEGIN
 	// so another process cannot invalidate that read snapshot before the write.
 	options := url.Values{"_txlock": {"immediate"}, "_pragma": {"busy_timeout(30000)", "foreign_keys(1)", "journal_mode(WAL)"}}
-	dsn := path + "?" + options.Encode()
-	if path != ":memory:" {
-		absolute, err := filepath.Abs(path)
-		if err != nil {
-			return nil, err
-		}
-		u := url.URL{Scheme: "file", Path: absolute, RawQuery: options.Encode()}
-		dsn = u.String()
+	dsn, err := SQLiteURI(path, options)
+	if err != nil {
+		return nil, err
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -60,6 +103,13 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	defer tx.Rollback()
+	var version int
+	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version > SchemaVersion {
+		return fmt.Errorf("%w (schema version %d, supported %d); upgrade trace-graph", ErrNewerSchema, version, SchemaVersion)
+	}
 	const schema = `
 CREATE TABLE IF NOT EXISTS symbols (id TEXT PRIMARY KEY, repo TEXT NOT NULL, file TEXT NOT NULL,
   name TEXT NOT NULL, kind TEXT NOT NULL, line INTEGER NOT NULL, signature TEXT, terms TEXT);
@@ -91,10 +141,6 @@ CREATE TABLE IF NOT EXISTS file_warnings(repo TEXT NOT NULL,path TEXT NOT NULL,w
 `
 	if _, err := tx.Exec(schema); err != nil {
 		return fmt.Errorf("migrating: %w", err)
-	}
-	var version int
-	if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
 	}
 	// Schema 4 replaces the search index first, so the clean-ups below
 	// delete through triggers that match the index they maintain.

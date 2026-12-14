@@ -26,7 +26,7 @@ func Embed(text string) []float32 {
 	add := func(word string) {
 		h := fnv.New32a()
 		h.Write([]byte(strings.ToLower(word)))
-		v[int(h.Sum32())%Dim] += 1
+		v[int(h.Sum32()%uint32(Dim))] += 1
 	}
 	for _, f := range strings.FieldsFunc(text, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsNumber(r)

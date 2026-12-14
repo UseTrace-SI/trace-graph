@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
@@ -303,5 +304,43 @@ func TestMCPResultsAreBoundedInBytes(t *testing.T) {
 	var code codeContext
 	if msg := callMCP(t, client, "graph_context", map[string]any{"query": "wide", "limit": 50}, &code); msg != "" || !code.Truncated {
 		t.Fatalf("large context result not bounded: %q %d", msg, len(code.Symbols))
+	}
+}
+
+func TestMCPInstructionsAndConcurrentAutoRefresh(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(t.TempDir(), "graph.db")
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Alpha() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := connectMCP(t, root, dbFile)
+	if instr := client.InitializeResult().Instructions; !strings.Contains(instr, "trace-graph") || !strings.Contains(instr, "graph_refresh") {
+		t.Fatalf("MCP ServerOptions.Instructions missing guidance: %q", instr)
+	}
+
+	// Concurrent prepare calls with --auto-refresh use double-checked locking
+	// so every caller sees a fresh index after the single refresh completes.
+	srv := &mcpServer{repo: root, db: dbFile, options: mcpOptions{autoRefresh: true}}
+	start := make(chan struct{})
+	const callers = 6
+	results := make([]*graph.Freshness, callers)
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx] = srv.prepare(context.Background())
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, f := range results {
+		if f == nil || f.State != graph.FreshnessFresh {
+			t.Fatalf("caller %d got freshness %+v, want fresh", i, f)
+		}
 	}
 }

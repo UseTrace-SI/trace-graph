@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -209,7 +208,7 @@ func readProjectPolicy(root string) ([]byte, error) {
 	if !expected.Mode().IsRegular() || expected.Size() > 65536 {
 		return nil, fmt.Errorf(".traceignore must be a regular file of at most 64 KiB")
 	}
-	file, err := anchor.OpenFile(".traceignore", os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	file, err := anchor.OpenFile(".traceignore", openReadOnlyFlags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -316,7 +315,8 @@ func PrepareRevisionPairWithPolicy(ctx context.Context, root, base, head, policy
 	if err != nil {
 		return nil, err
 	}
-	gitRoot, err := filepath.EvalSymlinks(strings.TrimSuffix(string(top), "\n"))
+	topPath := strings.TrimSuffix(strings.TrimSuffix(string(top), "\n"), "\r")
+	gitRoot, err := filepath.EvalSymlinks(filepath.FromSlash(topPath))
 	if err != nil || gitRoot != canonical {
 		return nil, fmt.Errorf("--repo must select the Git working-tree root")
 	}
@@ -420,6 +420,9 @@ func (b *revisionBatch) read(entry revisionEntry, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	end, err := b.output.ReadByte()
+	if err == nil && end == '\r' {
+		end, err = b.output.ReadByte()
+	}
 	if err != nil || end != '\n' {
 		return nil, fmt.Errorf("incomplete Git object response")
 	}

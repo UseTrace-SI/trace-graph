@@ -37,26 +37,37 @@ func indexBusyError(err error) error {
 }
 
 // go.mod is configuration, not a source, so it is not walked as a file. Its
-// module path still changes how imports resolve. Fold its content into every
-// file's cache key so a module-only edit forces a fresh analysis.
-func goModDigest(root string) (string, error) {
-	f, err := os.Open(filepath.Join(root, "go.mod"))
-	if os.IsNotExist(err) {
-		return "absent", nil
-	}
+// module path still changes how imports resolve. Read it once via os.OpenRoot,
+// fold its digest into every file's cache key, and reuse the parsed module
+// path across every Go file and the type-checking pass.
+func readGoMod(root string) (digest, module string, err error) {
+	anchor, err := os.OpenRoot(root)
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	defer anchor.Close()
+	f, err := openRegularSource(anchor, "go.mod")
+	if err != nil {
+		return "", "", err
+	}
+	if f == nil {
+		return "absent", "", nil
 	}
 	defer f.Close()
 	const limit = 1 << 20
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if len(data) > limit {
-		return "", fmt.Errorf("go.mod exceeds 1 MiB")
+		return "", "", fmt.Errorf("go.mod exceeds 1 MiB")
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
+	return fmt.Sprintf("%x", sha256.Sum256(data)), moduleFromText(data), nil
+}
+
+func goModDigest(root string) (string, error) {
+	digest, _, err := readGoMod(root)
+	return digest, err
 }
 
 // AnalyzeRepo commits a complete repository generation atomically. Content
@@ -166,7 +177,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		return Report{}, fmt.Errorf("repository is not a directory: %s", root)
 	}
 	start := indexClock()
-	modDigest, err := goModDigest(root)
+	modDigest, modName, err := readGoMod(root)
 	if err != nil {
 		return Report{}, fmt.Errorf("reading go.mod: %w", err)
 	}
@@ -178,7 +189,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		return Report{}, err
 	}
 	defer tx.Rollback()
-	w := &indexWriter{tx: tx}
+	w := &indexWriter{tx: tx, moduleOverride: &modName}
 	defer w.close()
 	cache, err := loadFileCache(ctx, tx, root)
 	if err != nil {
@@ -330,7 +341,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		if goSources, err = readUnchangedGoSources(root, goSources); err != nil {
 			return Report{}, fmt.Errorf("reading Go sources: %w", err)
 		}
-		if err := resolveRepository(ctx, tx, root, goSources, goOverBudget, typeScript); err != nil {
+		if err := resolveRepository(ctx, tx, root, modName, goSources, goOverBudget, typeScript); err != nil {
 			return Report{}, err
 		}
 		// The fingerprint lives inside the pass record, so a resolution
@@ -456,7 +467,7 @@ func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 }
 
 // resolveRepository recomputes every relation target of a generation.
-func resolveRepository(ctx context.Context, tx *sql.Tx, root string, goSources []goSource, goOverBudget bool, aliases tsAliases) error {
+func resolveRepository(ctx context.Context, tx *sql.Tx, root, module string, goSources []goSource, goOverBudget bool, aliases tsAliases) error {
 	// Edges derived by the Go type pass depend on other files, so they are
 	// always rebuilt. Lexical implements edges belong to their file.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM relations WHERE repo=? AND kind IN ('implements','dispatch','reference') AND id IN (SELECT relation_id FROM relation_targets WHERE hint='implements' OR substr(hint,1,9)='dispatch:' OR hint=?)", root, goMethodValueHint); err != nil {
@@ -468,7 +479,7 @@ func resolveRepository(ctx context.Context, tx *sql.Tx, root string, goSources [
 	if err := resolveLexical(ctx, tx, root, aliases); err != nil {
 		return fmt.Errorf("resolving imports and lexical calls: %w", err)
 	}
-	stats, err := resolveGoTypes(ctx, tx, root, moduleName(root), goSources, goOverBudget, goTypeOptions{})
+	stats, err := resolveGoTypes(ctx, tx, root, module, goSources, goOverBudget, goTypeOptions{})
 	if err != nil {
 		return fmt.Errorf("resolving Go types: %w", err)
 	}

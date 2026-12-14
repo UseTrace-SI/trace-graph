@@ -16,6 +16,14 @@ export PATH="$HOME/.local/bin:$PATH"
 trace-graph version
 ```
 
+Or install the coordinated bundle via Homebrew:
+
+```sh
+brew tap UseTrace-SI/tap
+brew install trace
+trace-graph version
+```
+
 To read the script before running it, download it first, or open
 <https://usetrace.si/install.txt>, which serves the same source as text:
 

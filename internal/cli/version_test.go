@@ -88,4 +88,27 @@ func TestBuildVersionFallsBackToModuleVersion(t *testing.T) {
 	if got := buildVersion(); got != "dev" || strings.Contains(got, "devel") {
 		t.Fatalf("devel build: %q", got)
 	}
+	// Go 1.24+ VCS pseudo-versions and +dirty stamps fall back to "dev",
+	// while clean release and pre-release tags are kept.
+	for _, pseudo := range []string{
+		"v0.0.0-20260401123456-0123456789ab",
+		"v0.1.1-0.20260401123456-0123456789ab",
+		"v0.1.0-alpha.0.20260401123456-0123456789ab+dirty",
+		"v0.1.0+dirty",
+	} {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Main: debug.Module{Version: pseudo}}, true
+		}
+		if got := buildVersion(); got != "dev" {
+			t.Fatalf("pseudo-version %q not filtered: got %q", pseudo, got)
+		}
+	}
+	for _, release := range []string{"v0.2.0", "v1.2.3-rc.1"} {
+		readBuildInfo = func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{Main: debug.Module{Version: release}}, true
+		}
+		if got := buildVersion(); got != release {
+			t.Fatalf("release tag %q filtered unexpectedly: got %q", release, got)
+		}
+	}
 }

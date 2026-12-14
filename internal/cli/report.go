@@ -482,7 +482,7 @@ func reportCmd() *cobra.Command {
 			if err := os.MkdirAll(filepath.Dir(out), 0700); err != nil {
 				return err
 			}
-			if err := os.WriteFile(out, []byte(rendered), 0600); err != nil {
+			if err := writeFileAtomic(out, []byte(rendered), 0600); err != nil {
 				return err
 			}
 			if asJSON {

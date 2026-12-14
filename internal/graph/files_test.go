@@ -344,3 +344,79 @@ func TestExcludedSourceFoldsPaths(t *testing.T) {
 		t.Fatalf("indexed %v", files)
 	}
 }
+
+func TestSubdirectoryRepoHonorsGitignoreAndRootTraceignore(t *testing.T) {
+	top, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", top, "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %s %v", out, err)
+	}
+	files := map[string]string{
+		".gitignore":               "*.gen.go\nignored_dir/\n",
+		".traceignore":             "sub/secret_root.go\n*.hidden.go\n",
+		"other.go":                 "package top\nfunc OutsideSub() {}\n",
+		"sub/.traceignore":         "secret_sub.go\n",
+		"sub/keep.go":              "package sub\nfunc Keep() {}\n",
+		"sub/skip.gen.go":          "package sub\nfunc Generated() {}\n",
+		"sub/ignored_dir/skip.go":  "package skip\nfunc IgnoredDir() {}\n",
+		"sub/secret_root.go":       "package sub\nfunc SecretRoot() {}\n",
+		"sub/nested/a.hidden.go":   "package nested\nfunc HiddenByRoot() {}\n",
+		"sub/secret_sub.go":        "package sub\nfunc SecretSub() {}\n",
+	}
+	for rel, content := range files {
+		p := filepath.Join(top, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sub := filepath.Join(top, "sub")
+	if _, err := AnalyzeRepo(sub, db); err != nil {
+		t.Fatalf("AnalyzeRepo(sub): %v", err)
+	}
+	rows, err := db.Query("SELECT name FROM symbols ORDER BY name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, name)
+	}
+	if got := strings.Join(names, ","); got != "Keep" {
+		t.Fatalf("subdirectory indexing leaked ignored/excluded symbols: got %q, want %q", got, "Keep")
+	}
+}
+
+func TestTraceignoreSlashNormalization(t *testing.T) {
+	ignored, err := parseProjectExclusions([]byte("secret/\n*.gen.go\nsub/only.go\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{
+		filepath.Join("secret", "a.go"),
+		filepath.Join("pkg", "foo.gen.go"),
+		filepath.Join("sub", "only.go"),
+	} {
+		if !ignored(p) {
+			t.Errorf("expected %q to be excluded by .traceignore", p)
+		}
+	}
+	if ignored(filepath.Join("pkg", "keep.go")) {
+		t.Error("unexpectedly excluded pkg/keep.go")
+	}
+}

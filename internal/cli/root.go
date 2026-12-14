@@ -24,6 +24,16 @@ import (
 var dbPath string
 var repoPath string
 
+func skipsRepoInit(cmd *cobra.Command) bool {
+	for c := cmd; c != nil; c = c.Parent() {
+		switch c.Name() {
+		case "version", "capabilities", "agent-guide", "completion", "help", "__complete", "__completeNoDesc":
+			return true
+		}
+	}
+	return false
+}
+
 func newRoot() *cobra.Command {
 	root := &cobra.Command{Use: "trace-graph", Short: "Code map for Trace", Long: `Code map for Trace: indexes a repository's files, symbols and relationships
 (calls, imports, routes, implements) into a local SQLite database and answers
@@ -43,7 +53,7 @@ Quick start:
 	root.PersistentFlags().StringVar(&dbPath, "db", "", "graph database path (default $TRACE_GRAPH_DB, else <repo>/.trace-graph/graph.db, or <repo>/.trace/graph/graph.db in a Trace project)")
 	root.PersistentFlags().StringVar(&repoPath, "repo", ".", "repository root (when omitted: the Git working-tree root containing the current directory)")
 	root.PersistentPreRunE = func(cmd *cobra.Command, _ []string) error {
-		if cmd.Name() == "version" || cmd.Name() == "capabilities" || cmd.Name() == "agent-guide" {
+		if skipsRepoInit(cmd) {
 			return nil
 		}
 		var err error
@@ -240,6 +250,9 @@ func symbolsCmd() *cobra.Command {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(cmd.Context(), db, repoPath); err != nil {
+			return err
+		}
 		rows, err := db.QueryContext(cmd.Context(), "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=? ORDER BY file,line,id LIMIT ?", repoPath, sqlLimit(probeLimit(limit)))
 		if err != nil {
 			return err
@@ -306,6 +319,9 @@ defaults to 100 and is capped at 1000.`, Args: cobra.ArbitraryArgs, RunE: func(c
 			ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 		}
+		if err := requireRepoState(ctx, db, repoPath); err != nil {
+			return err
+		}
 		symbols, err := querySymbols(ctx, db, repoPath, text, where, probeLimit(limit))
 		if err != nil {
 			return err
@@ -342,6 +358,9 @@ func neighborsCmd() *cobra.Command {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(cmd.Context(), db, repoPath); err != nil {
+			return err
+		}
 		result, err := lookupNeighbors(cmd.Context(), db, repoPath, args[0], 0)
 		if err != nil {
 			return err
@@ -371,6 +390,9 @@ func defCmd() *cobra.Command {
 			return err
 		}
 		defer db.Close()
+		if err := requireRepoState(cmd.Context(), db, repoPath); err != nil {
+			return err
+		}
 		defs, err := lookupDefinitions(cmd.Context(), db, repoPath, args[0], 0)
 		if err != nil {
 			return err

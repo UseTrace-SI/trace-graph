@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/embed"
@@ -20,10 +19,15 @@ import (
 )
 
 const (
-	maxSCIPBytes     = 64 << 20 // 64 MiB
-	maxSCIPDocuments = 100000
-	maxSCIPRecords   = 500000
-	scipRoleDef      = 1
+	maxSCIPBytes         = 64 << 20 // 64 MiB
+	maxSCIPDocuments     = 100000
+	maxSCIPRecords       = 500000
+	maxSCIPOccurrences   = 2000000
+	maxSCIPSymbolInfos   = 1000000
+	maxSCIPRelationships = 1000000
+	maxSCIPFields        = 10000000
+	maxSCIPRangeElems    = 64
+	scipRoleDef          = 1
 )
 
 // SCIPReport summarizes an imported SCIP index.
@@ -88,7 +92,7 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	if info.Size() > maxSCIPBytes {
 		return SCIPReport{}, fmt.Errorf("SCIP index exceeds 64 MiB limit")
 	}
-	f, err := rootAnchor.OpenFile(scipBase, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := rootAnchor.OpenFile(scipBase, openReadOnlyFlags, 0)
 	if err != nil {
 		return SCIPReport{}, fmt.Errorf("opening SCIP index: %w", err)
 	}
@@ -157,6 +161,15 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 		return SCIPReport{}, err
 	}
 	defer tx.Rollback()
+
+	// Clear prior repository rows atomically inside this transaction so a
+	// re-import replaces stale symbols, relations, and cache metadata cleanly
+	// without affecting other repositories sharing the same database.
+	for _, table := range []string{"relations", "symbols", "file_cache_v2", "file_warnings", "repo_resolution"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE repo=?", root); err != nil {
+			return SCIPReport{}, err
+		}
+	}
 
 	symStmt, err := tx.PrepareContext(ctx, `INSERT INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES(?,?,?,?,?,?,?,?)
 		ON CONFLICT(id) DO UPDATE SET repo=excluded.repo,file=excluded.file,name=excluded.name,kind=excluded.kind,line=excluded.line,signature=excluded.signature,terms=excluded.terms`)
@@ -342,7 +355,7 @@ func parseSCIPSymbolDescriptor(sym string) (name, kind string) {
 	kind = "symbol"
 	switch {
 	case strings.HasSuffix(desc, "()."):
-		kind = "function"
+		kind = "func"
 		desc = strings.TrimSuffix(desc, "().")
 	case strings.HasSuffix(desc, "#"):
 		kind = "type"
@@ -357,7 +370,7 @@ func parseSCIPSymbolDescriptor(sym string) (name, kind string) {
 	// Take the last descriptor segment after '/', '#', or '.'.
 	if idx := strings.LastIndexAny(desc, "/#."); idx >= 0 {
 		if idx < len(desc)-1 {
-			if desc[idx] == '#' && kind == "function" {
+			if desc[idx] == '#' && kind == "func" {
 				kind = "method"
 			}
 			desc = desc[idx+1:]
@@ -372,10 +385,55 @@ func parseSCIPSymbolDescriptor(sym string) (name, kind string) {
 
 // --- Minimal pure-Go protobuf wire decoder for scip.proto ---
 
+type scipDecoder struct {
+	maxDocs          int
+	maxOccurrences   int
+	maxSymbolInfos   int
+	maxRelationships int
+	maxFields        int
+	maxRangeElems    int
+
+	docs          int
+	occurrences   int
+	symbolInfos   int
+	relationships int
+	fields        int
+}
+
+func defaultSCIPDecoder() *scipDecoder {
+	return &scipDecoder{
+		maxDocs:          maxSCIPDocuments,
+		maxOccurrences:   maxSCIPOccurrences,
+		maxSymbolInfos:   maxSCIPSymbolInfos,
+		maxRelationships: maxSCIPRelationships,
+		maxFields:        maxSCIPFields,
+		maxRangeElems:    maxSCIPRangeElems,
+	}
+}
+
+func (d *scipDecoder) nextTag(b []byte) (fieldNum, wireType uint64, n int, err error) {
+	d.fields++
+	if d.fields > d.maxFields {
+		return 0, 0, 0, fmt.Errorf("SCIP index exceeds %d protobuf fields", d.maxFields)
+	}
+	fieldNum, wireType, n, err = consumeTag(b)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if fieldNum == 0 {
+		return 0, 0, 0, fmt.Errorf("invalid protobuf field number 0")
+	}
+	return fieldNum, wireType, n, nil
+}
+
 func parseSCIPIndex(b []byte) ([]scipDoc, error) {
+	return defaultSCIPDecoder().parseIndex(b)
+}
+
+func (d *scipDecoder) parseIndex(b []byte) ([]scipDoc, error) {
 	var docs []scipDoc
 	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
+		fieldNum, wireType, n, err := d.nextTag(b)
 		if err != nil {
 			return nil, err
 		}
@@ -386,14 +444,15 @@ func parseSCIPIndex(b []byte) ([]scipDoc, error) {
 				return nil, err
 			}
 			b = rest
-			doc, err := parseSCIPDocument(msg)
+			d.docs++
+			if d.docs > d.maxDocs {
+				return nil, fmt.Errorf("SCIP index exceeds %d documents", d.maxDocs)
+			}
+			doc, err := d.parseDocument(msg)
 			if err != nil {
 				return nil, err
 			}
 			docs = append(docs, doc)
-			if len(docs) > maxSCIPDocuments {
-				return nil, fmt.Errorf("SCIP index exceeds %d documents", maxSCIPDocuments)
-			}
 			continue
 		}
 		b, err = skipWireField(b, wireType)
@@ -404,10 +463,10 @@ func parseSCIPIndex(b []byte) ([]scipDoc, error) {
 	return docs, nil
 }
 
-func parseSCIPDocument(b []byte) (scipDoc, error) {
+func (d *scipDecoder) parseDocument(b []byte) (scipDoc, error) {
 	var doc scipDoc
 	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
+		fieldNum, wireType, n, err := d.nextTag(b)
 		if err != nil {
 			return doc, err
 		}
@@ -425,7 +484,11 @@ func parseSCIPDocument(b []byte) (scipDoc, error) {
 				return doc, err
 			}
 			b = rest
-			occ, err := parseSCIPOccurrence(msg)
+			d.occurrences++
+			if d.occurrences > d.maxOccurrences {
+				return doc, fmt.Errorf("SCIP index exceeds %d occurrences", d.maxOccurrences)
+			}
+			occ, err := d.parseOccurrence(msg)
 			if err != nil {
 				return doc, err
 			}
@@ -436,7 +499,11 @@ func parseSCIPDocument(b []byte) (scipDoc, error) {
 				return doc, err
 			}
 			b = rest
-			sym, err := parseSCIPSymbolInfo(msg)
+			d.symbolInfos++
+			if d.symbolInfos > d.maxSymbolInfos {
+				return doc, fmt.Errorf("SCIP index exceeds %d symbol records", d.maxSymbolInfos)
+			}
+			sym, err := d.parseSymbolInfo(msg)
 			if err != nil {
 				return doc, err
 			}
@@ -451,11 +518,12 @@ func parseSCIPDocument(b []byte) (scipDoc, error) {
 	return doc, nil
 }
 
-func parseSCIPOccurrence(b []byte) (scipOccurrence, error) {
+func (d *scipDecoder) parseOccurrence(b []byte) (scipOccurrence, error) {
 	var occ scipOccurrence
 	haveLine := false
+	rangeElems := 0
 	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
+		fieldNum, wireType, n, err := d.nextTag(b)
 		if err != nil {
 			return occ, err
 		}
@@ -467,15 +535,26 @@ func parseSCIPOccurrence(b []byte) (scipOccurrence, error) {
 				return occ, err
 			}
 			b = rest
-			if !haveLine && len(packed) > 0 {
-				v, _, err := consumeVarint(packed)
+			for len(packed) > 0 {
+				rangeElems++
+				if rangeElems > d.maxRangeElems {
+					return occ, fmt.Errorf("SCIP occurrence range exceeds %d elements", d.maxRangeElems)
+				}
+				v, m, err := consumeVarint(packed)
 				if err != nil {
 					return occ, err
 				}
-				occ.line = int(int32(v)) + 1
-				haveLine = true
+				packed = packed[m:]
+				if !haveLine {
+					occ.line = int(int32(v)) + 1
+					haveLine = true
+				}
 			}
 		case fieldNum == 1 && wireType == 0: // unpacked int32 range = 1
+			rangeElems++
+			if rangeElems > d.maxRangeElems {
+				return occ, fmt.Errorf("SCIP occurrence range exceeds %d elements", d.maxRangeElems)
+			}
 			v, m, err := consumeVarint(b)
 			if err != nil {
 				return occ, err
@@ -507,10 +586,10 @@ func parseSCIPOccurrence(b []byte) (scipOccurrence, error) {
 	return occ, nil
 }
 
-func parseSCIPSymbolInfo(b []byte) (scipSymbolInfo, error) {
+func (d *scipDecoder) parseSymbolInfo(b []byte) (scipSymbolInfo, error) {
 	var sym scipSymbolInfo
 	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
+		fieldNum, wireType, n, err := d.nextTag(b)
 		if err != nil {
 			return sym, err
 		}
@@ -528,7 +607,11 @@ func parseSCIPSymbolInfo(b []byte) (scipSymbolInfo, error) {
 				return sym, err
 			}
 			b = rest
-			rel, err := parseSCIPRelationship(msg)
+			d.relationships++
+			if d.relationships > d.maxRelationships {
+				return sym, fmt.Errorf("SCIP index exceeds %d relationships", d.maxRelationships)
+			}
+			rel, err := d.parseRelationship(msg)
 			if err != nil {
 				return sym, err
 			}
@@ -543,10 +626,10 @@ func parseSCIPSymbolInfo(b []byte) (scipSymbolInfo, error) {
 	return sym, nil
 }
 
-func parseSCIPRelationship(b []byte) (scipRelationship, error) {
+func (d *scipDecoder) parseRelationship(b []byte) (scipRelationship, error) {
 	var rel scipRelationship
 	for len(b) > 0 {
-		fieldNum, wireType, n, err := consumeTag(b)
+		fieldNum, wireType, n, err := d.nextTag(b)
 		if err != nil {
 			return rel, err
 		}

@@ -218,25 +218,15 @@ type diffHunk struct {
 func runGitDiff(ctx context.Context, repo string) (string, error) {
 	const maxDiffBytes = 8 << 20 // bound memory on large or hostile repositories
 	gitFlags := []string{"-c", "core.quotePath=false", "-c", "diff.noprefix=false", "-c", "diff.relative=false"}
-	hasHEAD := graph.LocalGitCommand(ctx, repo, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
-	attempts := [][]string{append(append([]string{}, gitFlags...), "diff", "HEAD", "-U0", "--no-color", "--no-ext-diff")}
-	if !hasHEAD {
-		attempts = [][]string{
-			append(append([]string{}, gitFlags...), "diff", "--cached", "-U0", "--no-color", "--no-ext-diff"),
-			append(append([]string{}, gitFlags...), "diff", "-U0", "--no-color", "--no-ext-diff"),
-		}
-	}
-	var lastErr error
-	for _, a := range attempts {
-		cmd := graph.LocalGitCommand(ctx, repo, a...)
+	runDiff := func(extra ...string) (string, error) {
+		args := append(append([]string{}, gitFlags...), extra...)
+		cmd := graph.LocalGitCommand(ctx, repo, args...)
 		pipe, err := cmd.StdoutPipe()
 		if err != nil {
-			lastErr = err
-			continue
+			return "", err
 		}
 		if err := cmd.Start(); err != nil {
-			lastErr = err
-			continue
+			return "", err
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(pipe, maxDiffBytes+1))
 		if len(raw) > maxDiffBytes {
@@ -248,19 +238,37 @@ func runGitDiff(ctx context.Context, repo string) (string, error) {
 			return "", fmt.Errorf("diff exceeds %d bytes", maxDiffBytes)
 		}
 		waitErr := cmd.Wait()
-		if readErr == nil && waitErr == nil {
-			return string(raw), nil
-		}
 		if readErr != nil {
-			lastErr = readErr
-		} else {
-			lastErr = waitErr
+			return "", readErr
+		}
+		if waitErr != nil {
+			return "", waitErr
+		}
+		return string(raw), nil
+	}
+	hasHEAD := graph.LocalGitCommand(ctx, repo, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
+	if hasHEAD {
+		return runDiff("diff", "HEAD", "-U0", "--no-color", "--no-ext-diff")
+	}
+	// Unborn HEAD (no commits yet): diff the working tree against the empty
+	// tree so both staged and unstaged changes (including intent-to-add files)
+	// are captured cleanly in one pass without duplicate hunks.
+	emptyCmd := graph.LocalGitCommand(ctx, repo, "hash-object", "-t", "tree", "--stdin")
+	emptyCmd.Stdin = strings.NewReader("")
+	if out, err := emptyCmd.Output(); err == nil {
+		if emptyTree := strings.TrimSpace(string(out)); emptyTree != "" {
+			return runDiff("diff", emptyTree, "-U0", "--no-color", "--no-ext-diff")
 		}
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("git diff failed")
+	cached, cachedErr := runDiff("diff", "--cached", "-U0", "--no-color", "--no-ext-diff")
+	unstaged, unstagedErr := runDiff("diff", "-U0", "--no-color", "--no-ext-diff")
+	if cachedErr != nil && unstagedErr != nil {
+		return "", cachedErr
 	}
-	return "", lastErr
+	if len(cached)+len(unstaged) > maxDiffBytes {
+		return "", fmt.Errorf("diff exceeds %d bytes", maxDiffBytes)
+	}
+	return cached + unstaged, nil
 }
 
 func parseGitDiff(diff string) []diffHunk {
@@ -322,7 +330,7 @@ func gitPathMapper(ctx context.Context, repo string) func(string) string {
 	if err != nil {
 		return func(p string) string { return filepath.ToSlash(strings.TrimPrefix(strings.TrimPrefix(p, "a/"), "b/")) }
 	}
-	lines := strings.Split(strings.TrimSuffix(string(out), "\n"), "\n")
+	lines := strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n"), "\n")
 	prefix := ""
 	if len(lines) > 1 {
 		prefix = filepath.ToSlash(lines[1])
@@ -1016,6 +1024,9 @@ func complexity(ctx context.Context, db *sql.DB, repo string, limit int) (comple
 	})
 	if len(report.Symbols) > limit {
 		report.Symbols, report.Truncated = report.Symbols[:limit], true
+	}
+	for i := range report.Symbols {
+		report.Symbols[i].ID = graph.UnscopedID(report.Symbols[i].ID)
 	}
 	return report, nil
 }

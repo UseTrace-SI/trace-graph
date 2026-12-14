@@ -597,7 +597,7 @@ trace-graph capabilities [--json]
 ```
 
 JSON description of the analyzer compiled into this executable: `version`,
-`analyzer` (`inventory-v16` or `treesitter-v10`), `analyzer_versions`,
+`analyzer` (`inventory-v17` or `treesitter-v10`), `analyzer_versions`,
 `languages`, `relationships` and at most eight `limitations`. The output is
 JSON with or without `--json`.
 

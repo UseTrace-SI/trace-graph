@@ -3,6 +3,7 @@ package graph
 import (
 	"fmt"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
@@ -35,6 +36,7 @@ func parseProjectExclusions(b []byte) (func(string) bool, error) {
 		patterns = append(patterns, strings.TrimPrefix(line, "/"))
 	}
 	return func(rel string) bool {
+		rel = filepath.ToSlash(rel)
 		for _, pattern := range patterns {
 			if strings.HasSuffix(pattern, "/") && (rel == strings.TrimSuffix(pattern, "/") || strings.HasPrefix(rel, pattern)) {
 				return true

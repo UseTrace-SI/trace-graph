@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -79,6 +80,8 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 	digestPrefix := fmt.Sprintf("%s@%s/%s:%s:", analyzerVersion, runtime.GOOS, runtime.GOARCH, modDigest)
 	start := time.Now()
 	seen := map[string]bool{}
+	goDirs := map[string]bool{}
+	var typeScript tsAliases
 	var differing []string
 	err = walkSourcesContext(ctx, root, func(rel string, f *os.File) error {
 		if err := ctx.Err(); err != nil {
@@ -86,6 +89,9 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 		}
 		rel = filepath.ToSlash(rel)
 		seen[rel] = true
+		if goTypesEnabled && strings.EqualFold(filepath.Ext(rel), ".go") {
+			goDirs[pathpkg.Dir(rel)] = true
+		}
 		cached, known := cache[rel]
 		if !known {
 			out.Added++
@@ -114,7 +120,11 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 			differing = append(differing, rel)
 		}
 		return nil
-	}, func(tsAliasInventory, tsConfigReader) error { return nil })
+	}, func(inventory tsAliasInventory, read tsConfigReader) error {
+		var err error
+		typeScript, err = collectTSAliases(ctx, seen, inventory, read)
+		return err
+	})
 	if err != nil {
 		return freshnessInterrupted(ctx, out, err)
 	}
@@ -124,13 +134,40 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 			differing = append(differing, rel)
 		}
 	}
+	dirDigest, err := goDirectoryDigest(root, goDirs)
+	if err != nil {
+		return freshnessInterrupted(ctx, out, err)
+	}
+	resolutionStale := false
+	var previousGoDirs, previousTS sql.NullString
+	resErr := db.QueryRowContext(ctx, "SELECT json_extract(detail,'$.go_dirs_digest'),json_extract(detail,'$.tsconfig_digest') FROM repo_resolution WHERE repo=?", root).Scan(&previousGoDirs, &previousTS)
+	switch {
+	case resErr == nil:
+		var reasons []string
+		if !previousGoDirs.Valid || previousGoDirs.String != dirDigest {
+			resolutionStale = true
+			reasons = append(reasons, "Go package directories changed since indexing")
+		}
+		if !previousTS.Valid || previousTS.String != typeScript.digest {
+			resolutionStale = true
+			reasons = append(reasons, "TypeScript configuration changed since indexing")
+		}
+		if len(reasons) > 0 {
+			out.Reason = strings.Join(reasons, "; ")
+		}
+	case errors.Is(resErr, sql.ErrNoRows) || strings.Contains(resErr.Error(), "no such table"):
+		// Indexes without resolution fingerprints (older builds or SCIP imports)
+		// rely on source cache comparisons alone.
+	default:
+		return freshnessInterrupted(ctx, out, resErr)
+	}
 	sort.Strings(differing)
 	if len(differing) > maxFreshnessPaths {
 		differing = differing[:maxFreshnessPaths]
 	}
 	out.Paths = differing
 	out.State = FreshnessFresh
-	if out.Changed+out.Added+out.Removed > 0 {
+	if out.Changed+out.Added+out.Removed > 0 || resolutionStale {
 		out.State = FreshnessStale
 	}
 	return out, nil
