@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -182,7 +183,13 @@ func TestSQLiteURICrossPlatformFormatting(t *testing.T) {
 		}
 	}
 	// Real open with spaces and URI-reserved characters in the path.
-	specialDir := filepath.Join(t.TempDir(), "my repo #1?%2")
+	name := "my repo #1?%2"
+	if runtime.GOOS == "windows" {
+		// '?' is not allowed in Windows file names; the URI formatting above
+		// covers it.
+		name = "my repo #1%2"
+	}
+	specialDir := filepath.Join(t.TempDir(), name)
 	if err := os.MkdirAll(specialDir, 0700); err != nil {
 		t.Fatal(err)
 	}
