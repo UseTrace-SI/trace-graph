@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -147,6 +148,9 @@ func TestRegressionCochangeIgnoresAmbientGitRedirection(t *testing.T) {
 // git log quoted non-ASCII and special-character paths ("\303\274ber.go"),
 // so they failed the source filter and vanished from cochange.
 func TestRegressionCochangeKeepsQuotedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("NTFS does not permit literal backslash characters in filenames")
+	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

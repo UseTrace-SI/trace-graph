@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -60,7 +61,7 @@ func TestDefaultDatabaseDirectoryIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := info.Mode().Perm(); perm != 0700 {
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0700 {
 		t.Fatalf("database directory mode %o, want 700", perm)
 	}
 }
