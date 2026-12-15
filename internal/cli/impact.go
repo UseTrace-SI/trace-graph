@@ -36,7 +36,7 @@ func openReadIndex(file string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	db.SetMaxOpenConns(4)
 	if err := store.CheckSchemaVersion(context.Background(), db); err != nil {
 		db.Close()
 		return nil, err

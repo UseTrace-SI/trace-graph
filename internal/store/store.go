@@ -73,7 +73,16 @@ func Open(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	// WAL allows concurrent readers alongside one writer. Keep a small pool for
+	// file-backed databases so concurrent graph queries and MCP tools never
+	// serialize on one connection; IMMEDIATE transactions keep writes safe.
+	// In-memory databases are per-connection, so they must stay single.
+	if path == ":memory:" {
+		db.SetMaxOpenConns(1)
+	} else {
+		db.SetMaxOpenConns(8)
+		db.SetMaxIdleConns(4)
+	}
 	// Concurrent first opens can collide while enabling WAL, before SQLite's
 	// busy handler can wait. Retry only this idempotent initialization step.
 	var initializeErr error

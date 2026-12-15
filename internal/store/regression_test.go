@@ -199,3 +199,44 @@ func TestSQLiteURICrossPlatformFormatting(t *testing.T) {
 	}
 	db.Close()
 }
+
+func TestOpenAllowsConcurrentReadersWithActiveWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "graph.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("INSERT INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES('s1','r','a.go','Alpha','func',1,'func Alpha()','alpha')"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("INSERT INTO symbols(id,repo,file,name,kind,line,signature,terms) VALUES('s2','r','b.go','Beta','func',1,'func Beta()','beta')"); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var count int
+			if err := db.QueryRow("SELECT COUNT(*) FROM symbols").Scan(&count); err != nil {
+				errs <- err
+				return
+			}
+			if count != 1 {
+				errs <- fmt.Errorf("reader saw %d symbols while write tx open, want 1", count)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent WAL read failed: %v", err)
+	}
+}
