@@ -13,10 +13,13 @@ trace-graph --repo /path/to/repo mcp
 
 ## What to expect
 
-- **Read-only.** Every tool is annotated read-only and idempotent, and none
-  reaches outside the repository's index and Git history. The server opens
-  the last committed index generation for each call. It never creates,
-  migrates or refreshes the index.
+- **Read-only lookups, explicit refresh.** The 12 lookup tools are annotated
+  read-only and idempotent, and none reaches outside the repository's index
+  and Git history. By default they open the last committed index generation
+  without modifying it. The `graph_refresh` tool (annotated non-read-only,
+  non-destructive, idempotent) updates or creates the local index on demand,
+  and starting the server with `--auto-refresh` refreshes a stale or missing
+  index before lookups.
 - **Repository-scoped.** The server answers for `--repo` only. Symbol IDs are
   returned in the short `<file>:<name>:<line>` form.
 - **Bounded.** Each call has a two-second deadline (ten seconds for
@@ -78,6 +81,7 @@ The server identifies itself as `trace-graph` with the binary's version.
 | `graph_diagram` | `format` (`mermaid` or `dot`), `limit` 1–500 (200) | Mermaid or Graphviz DOT text, as [`viz --format`](commands.md#viz) |
 | `graph_query` | `query`, `where` (up to 8), `limit` 1–200 (50) | filtered symbols, as [`query --where`](commands.md#query) |
 | `graph_map` | `tokens` 1–4000 (1000) | token-budgeted repository map, as [`map`](commands.md#map) |
+| `graph_refresh` | `max_seconds` 1–60 (60) | updates or creates the local index from changed working-tree files |
 
 Unknown arguments are rejected. Note that `graph_impact` has tighter limits
 than the `impact` command (200 symbols instead of 1,000, default 50).
@@ -162,6 +166,9 @@ returns `protocol`, `repo`, `tokens` (the budget), `used_tokens`, `files`
 `omitted_files`, `omitted_symbols`, `truncated` and `map` (the text).
 `used_tokens` is an estimate of four bytes per token, not a model
 tokenizer.
+
+`graph_refresh` returns `repo`, `status`, `files`, `read`, `analyzed`,
+`symbols_updated`, optional `file_warnings` and `freshness`.
 
 ### Errors
 
