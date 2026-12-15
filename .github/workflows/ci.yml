@@ -112,8 +112,8 @@ jobs:
         run: |
           go build -o "$RUNNER_TEMP/trace-graph.exe" ./cmd/trace-graph
           go vet ./...
-      - name: Store and embed unit tests
-        run: go test -count=1 ./internal/store ./internal/embed ./internal/ident
+      - name: Full Windows package test suite
+        run: go test -count=1 -timeout 10m ./...
       - name: CLI smoke test
         run: |
           set -euo pipefail
