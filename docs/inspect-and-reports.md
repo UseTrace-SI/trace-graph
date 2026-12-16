@@ -52,22 +52,25 @@ callbacks and dependency code are not followed.
 
 *What has no caller?*
 
-Lists every symbol that no resolved `call` or `dispatch` edge reaches,
-except entry points and tests (`main`, `init`, `Test*`, `Benchmark*`,
-`Example*`, `Fuzz*`, `test_*`, and files matching `_test.`, `.test.`,
-`.spec.` or `/testdata/`).
+Lists functions and methods that nothing in the index calls, dispatches to,
+references as a value (callbacks, handlers, method values) or registers as a
+route handler. Entry points and tests (`main`, `init`, `Test*`, `Benchmark*`,
+`Example*`, `Fuzz*`, `test_*`, and files matching `_test.`, `.test.`, `.spec.`
+or `/testdata/`), exported Go functions of importable packages (outside `main`
+and `internal/`), cgo exports, `//go:linkname` targets, and languages whose
+calls this build does not record are skipped automatically.
 
-This is a list of candidates to look at, not a list of things to delete. It
-includes:
+Each result carries a `confidence` (`high` or `low`) and, for `low`, a
+`reason` (such as an exported method that may satisfy an external interface,
+build variants declared in multiple files of a package, lexical-only call
+resolution, or a partial Go type pass). Only high-confidence candidates are
+printed by default; pass `--all` to include low-confidence candidates, and
+`--exclude GLOB` (repeatable) to skip files matching a `path.Match` glob or
+directory prefix.
 
-- types, variables and constants, which nothing "calls";
-- HTTP route handlers and anything else registered rather than called;
-- functions passed as values or used as callbacks;
-- exported API that is used only from outside the repository;
-- symbols of lexical-inventory languages, which have no call edges.
-
-On this repository it lists 327 of 884 symbols. Use `--json` and filter by
-`kind` to cut it down, for example to `func` and `method`.
+Treat the list as high-signal candidates rather than proof: reflection,
+cross-module interfaces, and unindexed entry points can still invoke code that
+appears uncalled locally.
 
 ## inspect boundaries
 

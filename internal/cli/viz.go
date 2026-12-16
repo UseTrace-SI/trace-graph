@@ -188,7 +188,7 @@ func vizCmd() *cobra.Command {
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}

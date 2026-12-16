@@ -14,7 +14,6 @@ import (
 type snapshotSymbol struct {
 	codeSymbol
 	SourceHash string `json:"source_hash,omitempty"`
-	EndLine    int    `json:"end_line,omitempty"`
 }
 
 // maxSnapshotRecords is the shared bound for snapshot producers and consumers.
@@ -33,7 +32,7 @@ func snapshotCmd() *cobra.Command {
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}

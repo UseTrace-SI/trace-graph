@@ -19,7 +19,7 @@ import (
 var ErrNewerSchema = errors.New("index was created by a newer version of trace-graph")
 
 // SQLiteURI builds a cross-platform SQLite DSN for path with query options.
-// File paths are normalized to a file:/// URI with forward slashes and
+// File paths are normalized to a file: URI with forward slashes and
 // percent-encoded special characters so Windows drive paths, UNC paths,
 // spaces, '#', '?' and '%' work cleanly on every platform.
 func SQLiteURI(path string, options url.Values) (string, error) {
@@ -39,6 +39,17 @@ func SQLiteURI(path string, options url.Values) (string, error) {
 
 func formatSQLiteFileURI(path, rawQuery string) string {
 	slashed := strings.ReplaceAll(path, "\\", "/")
+	if rest, ok := strings.CutPrefix(slashed, "//?/UNC/"); ok {
+		slashed = "//" + rest
+	} else if rest, ok := strings.CutPrefix(slashed, "//?/"); ok {
+		slashed = rest
+	}
+	if rest, ok := strings.CutPrefix(slashed, "//"); ok {
+		if host, sharePath, hasSlash := strings.Cut(rest, "/"); host != "" && hasSlash {
+			u := url.URL{Scheme: "file", Host: host, Path: "/" + sharePath, RawQuery: rawQuery}
+			return u.String()
+		}
+	}
 	if !strings.HasPrefix(slashed, "/") {
 		slashed = "/" + slashed
 	}

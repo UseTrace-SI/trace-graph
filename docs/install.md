@@ -8,7 +8,7 @@ build from a clone.
 
 The bundle contains `trace`, `trace-brain` and `trace-graph`, built together
 and stamped with one version. It is published for macOS and Linux on amd64 and
-arm64.
+arm64 (`.tar.gz`), with preview Windows zip bundles on amd64 and arm64.
 
 ```sh
 curl -fsSL https://usetrace.si/install.sh | sh
@@ -55,7 +55,7 @@ not on your `PATH`.
 
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--version VERSION` | `TRACE_VERSION` | the version the site serves | Install a specific bundle, for example `v0.0.1`. |
+| `--version VERSION` | `TRACE_VERSION` | the version the site serves | Install a specific bundle, for example `v0.0.2`. |
 | `--install-dir DIRECTORY` | `TRACE_INSTALL_DIR` | `~/.local/bin` | Where the binaries go. |
 | | `TRACE_REQUIRE_COMPANIONS` | `1` for the hosted installer | `1` installs `trace-brain` and `trace-graph` with `trace`; `0` installs only `trace` and `trc`. |
 | `-h`, `--help` | | | Show usage. |
@@ -63,10 +63,10 @@ not on your `PATH`.
 Pass options through the pipe with `sh -s --`:
 
 ```sh
-curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.1 --install-dir "$HOME/bin"
+curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.2 --install-dir "$HOME/bin"
 ```
 
-`trace-graph version` prints the bundle version, `trace-graph 0.0.1` for this
+`trace-graph version` prints the bundle version, `trace-graph 0.0.2` for this
 one. If it prints something else, that is the version the installer delivered.
 
 ### Downloading a bundle by hand
@@ -76,7 +76,7 @@ Bundles are named `trace_<version>_<os>_<arch>.tar.gz` and sit next to a
 `darwin` or `linux`; `<arch>` is `amd64` or `arm64`.
 
 ```sh
-VERSION=0.0.1 OS=linux ARCH=amd64
+VERSION=0.0.2 OS=linux ARCH=amd64
 curl -fsSLO "https://usetrace.si/downloads/v$VERSION/trace_${VERSION}_${OS}_${ARCH}.tar.gz"
 curl -fsSLO "https://usetrace.si/downloads/v$VERSION/checksums.txt"
 sha256sum --check --ignore-missing checksums.txt   # macOS: shasum -a 256 --check --ignore-missing checksums.txt
@@ -89,11 +89,21 @@ the build.
 
 ### Windows
 
-There is no Windows installer and no Windows bundle. The code compiles for
-`windows/amd64` and `windows/arm64`, and CI checks that it keeps compiling,
-but the test suite does not run on Windows. To try it, build from a clone.
-Windows has no inode change time, so every refresh there reads and hashes
-every source file instead of skipping unchanged ones by their stat key.
+0.0.2 publishes `trace_0.0.2_windows_amd64.zip` and
+`trace_0.0.2_windows_arm64.zip`, each containing `trace-graph.exe` alongside
+`trace.exe` and `trace-brain.exe`, and the hosted PowerShell installer installs
+all three:
+
+```powershell
+irm https://usetrace.si/install.ps1 | iex
+```
+
+Windows remains a preview. CI runs the full package test suite and CLI smoke
+tests on `windows-latest` (`windows/amd64`) and cross-compiles both
+`windows/amd64` and `windows/arm64`, though live agent workflows on Windows are
+less verified than on Linux and macOS. Windows has no inode change time, so
+every refresh there reads and hashes every source file instead of skipping
+unchanged ones by their stat key.
 
 ## Building from a clone
 
@@ -124,9 +134,9 @@ To stamp a version the way the bundle build does:
 
 ```sh
 go build -trimpath \
-  -ldflags "-s -w -X github.com/UseTrace-SI/trace-graph/internal/cli.Version=0.0.1" \
+  -ldflags "-s -w -X github.com/UseTrace-SI/trace-graph/internal/cli.Version=0.0.2" \
   -o trace-graph ./cmd/trace-graph
-./trace-graph version          # trace-graph 0.0.1
+./trace-graph version          # trace-graph 0.0.2
 ```
 
 Platform coverage:
@@ -136,7 +146,8 @@ Platform coverage:
 | linux/amd64 (`ubuntu-latest` runner) | yes | built natively | yes |
 | darwin/arm64 (`macos-latest` runner) | yes | built natively, and cross-compiled | yes |
 | linux/arm64, darwin/amd64 | no | yes | yes |
-| windows/amd64, windows/arm64 | no | yes | no |
+| windows/amd64 (`windows-latest` runner) | yes | yes | yes (preview) |
+| windows/arm64 | no | yes | yes (preview) |
 
 ## The Tree-sitter build
 

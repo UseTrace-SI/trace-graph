@@ -76,7 +76,7 @@ func moduleName(repo string) string {
 		return ""
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 65536))
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
 		return ""
 	}
@@ -189,8 +189,10 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 	}
 	hashComments, slashComments := !slashCommentOnly[lang], !hashCommentOnly[lang]
 	regexes := lang == "javascript" || lang == "typescript"
-	var prev byte // last significant code character; 'a' after a literal
-	word := ""    // identifier ending at prev
+	var prev byte        // last significant code character; 'a' after a literal
+	var wordBuf [12]byte // bounded identifier buffer (longest regexKeyword is 10 bytes)
+	wordLen := 0
+	inWord := false
 	for i := 0; i < len(b); {
 		if lang == "rust" && b[i] == '\'' {
 			width := rustCharLiteral(b, i)
@@ -202,7 +204,7 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				literal(i)
 				i++
 			}
-			prev, word = 'a', ""
+			prev, wordLen, inWord = 'a', 0, false
 			continue
 		}
 		if (hashComments && b[i] == '#') || (slashComments && b[i] == '/' && i+1 < len(b) && b[i+1] == '/') {
@@ -210,6 +212,7 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				comment(i)
 				i++
 			}
+			inWord = false
 			continue
 		}
 		if slashComments && b[i] == '/' && i+1 < len(b) && b[i+1] == '*' {
@@ -226,9 +229,10 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				comment(i)
 				i++
 			}
+			inWord = false
 			continue
 		}
-		if regexes && b[i] == '/' && (prev == 0 || strings.IndexByte(regexPrecedes, prev) >= 0 || prev == '}' || (lexIdentByte(prev, true) && regexKeywords[word])) {
+		if regexes && b[i] == '/' && (prev == 0 || strings.IndexByte(regexPrecedes, prev) >= 0 || prev == '}' || (lexIdentByte(prev, true) && wordLen > 0 && wordLen <= len(wordBuf) && regexKeywords[string(wordBuf[:wordLen])])) {
 			if end := regexLiteralEnd(b, i); end > 0 {
 				for j := i + 1; j < end-1; j++ {
 					literal(j)
@@ -237,7 +241,7 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				for i < len(b) && lexIdentByte(b[i], false) {
 					i++ // flags
 				}
-				prev, word = 'a', ""
+				prev, wordLen, inWord = 'a', 0, false
 				continue
 			}
 		}
@@ -276,19 +280,31 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				literal(i)
 				i++
 			}
-			prev, word = 'a', ""
+			prev, wordLen, inWord = 'a', 0, false
 			continue
 		}
-		if c := b[i]; c != ' ' && c != '\t' && c != '\n' && c != '\r' {
-			if lexIdentByte(c, true) {
-				if !lexIdentByte(prev, true) {
-					word = ""
-				}
-				word += string(c)
+		if regexes {
+			c := b[i]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				inWord = false
 			} else {
-				word = ""
+				if lexIdentByte(c, true) {
+					if !inWord {
+						wordLen = 0
+						inWord = true
+					}
+					if wordLen < len(wordBuf) {
+						wordBuf[wordLen] = c
+						wordLen++
+					} else {
+						wordLen = len(wordBuf) + 1
+					}
+				} else {
+					wordLen = 0
+					inWord = false
+				}
+				prev = c
 			}
-			prev = c
 		}
 		i++
 	}

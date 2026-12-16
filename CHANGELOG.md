@@ -9,19 +9,33 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 (`trace`, `trace-brain`, `trace-graph`), so its version always equals the
 bundle's.
 
-## [Unreleased]
+## [0.0.2] - 2026-12-15
+
+Part of the coordinated 0.0.2 bundle.
 
 ### Added
 
+- **Index status & freshness.** `trace-graph status [--json] [--timeout D]`
+  reports whether the index matches the working tree (`ready`, `stale`,
+  `missing_index`, or `unknown`), including changed/added/removed counts,
+  TypeScript config changes, Go package directory changes, and incomplete Go
+  type passes.
+- **MCP freshness & on-demand refresh.** Every MCP tool result now carries a
+  `freshness` summary, `graph_refresh` updates or creates the index
+  incrementally within a bounded budget (1–60s), and `mcp --auto-refresh`
+  automatically refreshes a stale or missing index before lookups. MCP server
+  instructions also include untrusted-data framing for repository symbols,
+  signatures, file paths, and comments.
 - **Watch mode.** `analyze --watch` keeps the index current without the Trace
   daemon: it polls the working tree (`--interval`, default 1s), waits for a
-  burst of edits to stay quiet (`--debounce`, default 500ms), re-indexes
-  incrementally and stops cleanly on Ctrl-C or SIGTERM.
-- **Structured lookups.** `def --json` and `neighbors --json` print the same
-  protocol-1 envelope as `query`, with symbols carrying `id` (short form),
-  `file`, `name`, `kind`, `line` and `signature`; `neighbors` callers carry
-  both the caller's declaration and the call site. `impact --json` already
-  reported its symbol and nodes in that shape.
+  burst of edits to stay quiet (`--debounce`, default 500ms, or immediate with
+  `0s`), re-indexes incrementally (including when index state goes missing) and
+  stops cleanly on Ctrl-C or SIGTERM.
+- **Structured lookups & `end_line`.** `def --json` and `neighbors --json`
+  print the same protocol-1 envelope as `query`, and symbol JSON responses now
+  include `end_line` (when available) alongside `id` (short form), `file`,
+  `name`, `kind`, `line`, and `signature`; `neighbors` callers carry both the
+  caller's declaration and the call site.
 - **MCP graph surface.** Six read-only tools join the MCP server:
   `graph_dead_code` (confidence, reasons and file exclusions),
   `graph_boundaries`, `graph_complexity` (a graph-only heuristic),
@@ -35,8 +49,45 @@ bundle's.
 - **Diagram export.** `viz --format mermaid|dot` exports the graph as text.
 - **Repository map.** `map --tokens N` prints a ranked repository map that
   fits a token budget and reports omitted files and symbols.
-- **Dead-code exclusions.** `inspect dead-code --exclude GLOB` skips files
-  by glob or directory prefix.
+- **Dead-code precision & exclusions.** `inspect dead-code` now reports only
+  functions and methods, accounts for Go closure calls, package-level
+  initializers, function/method values, route handlers, and exported package
+  API, attaches `high`/`low` confidence with reasons (`--all` lists
+  low-confidence results), and supports `--exclude GLOB`.
+- **Managed `agent-guide` blocks.** `agent-guide --write FILE` updates a
+  delimited `<!-- trace-graph:begin -->` / `<!-- trace-graph:end -->` block in
+  place instead of replacing the file, with `--dry-run` unified diffs and
+  `--force-overwrite`.
+- **Build metadata & language depth.** `version --json` reports build version,
+  VCS commit/dirty status, Go version, platform, active analyzer, and
+  per-language analysis depth.
+- **Repository root discovery & `$TRACE_GRAPH_DB`.** Running without `--repo`
+  from a subdirectory discovers the Git working-tree root so one checkout
+  shares a single index; `$TRACE_GRAPH_DB` overrides the default index path
+  when `--db` is omitted; indexes created inside a Git checkout are excluded
+  locally via `.git/info/exclude`.
+- **Windows preview & CI.** Published preview Windows zip bundles
+  (`windows/amd64`, `windows/arm64`) and enabled the full package test suite
+  and CLI smoke tests on `windows-latest` in CI.
+
+### Changed & Fixed
+
+- **Analyzer `inventory-v18`.** Bumped the default analyzer version from
+  `inventory-v17` to `inventory-v18` for Go closure and initializer call
+  attribution, Go raw-string masking, Clojure `defn-`, `go.mod` inline
+  comments, O(N) `maskSpans` token scanning, and Git merge-conflict path
+  deduplication.
+- **Concurrency & performance.** Enabled a WAL reader connection pool for
+  file-backed SQLite databases, shared a pooled read-only `*sql.DB` across
+  MCP server tool calls, and replaced linear MCP truncation with binary
+  search (plus JSON-escaped size trimming for `graph_diagram` and `graph_map`).
+- **Security & reliability hardening.** Confined `.git/info/exclude` writes
+  via `os.OpenRoot` with symlink and untrusted-`gitdir` rejection; added
+  `--no-textconv` and hunk-body tracking to `inspect changes`; hardened MCP
+  stdio transport against malformed frames and handler panics; made SCIP
+  imports atomically replace per-repo data with `func` kind consistency,
+  dangling-target guards, and Windows drive-path rejection; upgraded toolchain
+  to Go 1.27.5 (`GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7038`).
 
 ## [0.0.1] - 2026-12-09
 
@@ -105,4 +156,5 @@ distributed without a changelog.
 - `health` can exceed its two-second deadline on a very large index when the
   machine is heavily loaded.
 
-[Unreleased]: https://github.com/UseTrace-SI/trace-graph/commits/main
+[0.0.2]: https://github.com/UseTrace-SI/trace-graph/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/UseTrace-SI/trace-graph/releases/tag/v0.0.1

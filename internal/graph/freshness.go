@@ -139,11 +139,16 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 		return freshnessInterrupted(ctx, out, err)
 	}
 	resolutionStale := false
+	var complete int
 	var previousGoDirs, previousTS sql.NullString
-	resErr := db.QueryRowContext(ctx, "SELECT json_extract(detail,'$.go_dirs_digest'),json_extract(detail,'$.tsconfig_digest') FROM repo_resolution WHERE repo=?", root).Scan(&previousGoDirs, &previousTS)
+	resErr := db.QueryRowContext(ctx, "SELECT complete,json_extract(detail,'$.go_dirs_digest'),json_extract(detail,'$.tsconfig_digest') FROM repo_resolution WHERE repo=?", root).Scan(&complete, &previousGoDirs, &previousTS)
 	switch {
 	case resErr == nil:
 		var reasons []string
+		if complete != 1 {
+			resolutionStale = true
+			reasons = append(reasons, "Go type checking was partial")
+		}
 		if !previousGoDirs.Valid || previousGoDirs.String != dirDigest {
 			resolutionStale = true
 			reasons = append(reasons, "Go package directories changed since indexing")

@@ -6,7 +6,7 @@ A precomputed code map for coding agents.
 imports, HTTP routes, `implements`/`extends`, interface dispatch) into a local
 SQLite database and answers structural questions from that index: where is
 this defined, who calls it, what is affected if it changes, what differs
-between two commits. Agents get the same lookups as read-only
+between two commits. Agents get the same lookups plus on-demand indexing as
 [MCP](docs/mcp.md) tools, so they can ask for structure instead of spending
 tool calls and context on `grep` and file reads.
 
@@ -57,11 +57,12 @@ trace-graph version
 To pin this version, pass it to the installer:
 
 ```sh
-curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.1
+curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.2
 ```
 
-`trace-graph version` prints the bundle version, `trace-graph 0.0.1` for this
-one. There is no Windows installer or Windows bundle; see
+`trace-graph version` prints the bundle version, `trace-graph 0.0.2` for this
+one. The 0.0.2 Windows archives include `trace-graph.exe`, and the hosted
+PowerShell installer installs it; Windows remains a preview. See
 [installation](docs/install.md) for options, including `--install-dir`.
 
 ### From a clone
@@ -88,7 +89,7 @@ CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
 This needs a C compiler, because the Tree-sitter grammars are C. The two
 builds are different analyzers, not a superset of each other:
 
-| | Default build (`inventory-v17`) | `-tags treesitter` (`treesitter-v10`) |
+| | Default build (`inventory-v18`) | `-tags treesitter` (`treesitter-v10`) |
 | --- | --- | --- |
 | Toolchain | pure Go | cgo and a C compiler |
 | Languages | 34 (see below) | Go, Python, JavaScript, TypeScript, Rust, Java, C, C++, Ruby |
@@ -113,6 +114,7 @@ trace-graph impact AnalyzeRepoReport --depth 2   # transitive callers
 trace-graph impact Execute --direction callees --paths
 trace-graph query --where kind=method --limit 5  # exact field filters
 trace-graph map --tokens 512                     # token-budgeted repository map
+trace-graph status                               # check index freshness
 trace-graph health                               # coverage and resolution counts
 ```
 
@@ -138,10 +140,12 @@ callees of Execute (internal/cli/root.go:116), indexed 1796536764388:
 Partial result: depth or result limit reached.
 ```
 
-Used on its own, `analyze` writes the index to `.trace-graph/graph.db` inside
-the repository; add `.trace-graph/` to `.gitignore`, or choose another
-location with `--db`. Lookups never create or refresh an index: run `analyze`
-(or `refresh`, which reports JSON) again after the code changes, or keep
+Used on its own, `analyze` resolves the Git working-tree root (so running from
+a subdirectory shares one index), writes the index to `.trace-graph/graph.db`
+inside the repository, and excludes it locally via `.git/info/exclude` without
+editing `.gitignore`. Override the location with `--db` or `$TRACE_GRAPH_DB`.
+Lookups never create or refresh an index: check staleness with `status`, run
+`analyze` (or `refresh`, which reports JSON) again after code changes, or keep
 `trace-graph analyze --watch` running and it re-indexes after a debounced
 change (Ctrl-C stops it).
 
@@ -183,8 +187,10 @@ trace-graph inspect boundaries                      # packages and cross-package
 trace-graph cochange                                # files that change together in Git history
 ```
 
-`dead-code` lists candidates, not proof: types, HTTP handlers and anything
-reached only through unresolved or dynamic calls appear in it too.
+`dead-code` lists uncalled functions and methods with `high` or `low`
+confidence, skipping entry points, tests, exported Go package API, route
+handlers, and referenced function/method values; pass `--all` for
+low-confidence candidates and `--exclude GLOB` to filter paths.
 
 **Compare revisions.** `compare --base main --head HEAD` analyzes two local
 commits from Git objects in memory, without touching the checkout, the Git
@@ -204,14 +210,18 @@ opened from disk. See [inspection and reports](docs/inspect-and-reports.md).
 
 **Agent instructions.** `trace-graph agent-guide --format claude|cursor|agents`
 prints a ready-made block for `CLAUDE.md`, `.cursorrules` or `AGENTS.md`;
-`--write FILE` saves it. See [agents](docs/agents.md).
+`--write FILE` updates a managed block in place (preserving your other notes),
+with `--dry-run` and `--force-overwrite`. See [agents](docs/agents.md).
 
 Every command and flag is in the [command reference](docs/commands.md).
 
 ## MCP server
 
-`trace-graph mcp` serves the index of one repository over stdin/stdout. All
-tools are read-only and bounded.
+`trace-graph mcp` serves the index of one repository over stdin/stdout. The 12
+lookup tools are read-only and bounded, and every result reports index
+`freshness`; `graph_refresh` updates or creates the index incrementally on
+demand, and `--auto-refresh` refreshes a stale or missing index automatically
+before lookups.
 
 | Tool | Purpose |
 | --- | --- |
@@ -227,6 +237,7 @@ tools are read-only and bounded.
 | `graph_diagram` | Mermaid or Graphviz DOT export of the graph |
 | `graph_query` | read-only ad hoc query with field filters and limits |
 | `graph_map` | token-budgeted repository map with omission counts |
+| `graph_refresh` | incrementally update or create the local index (1–60s budget) |
 
 Client configuration:
 
@@ -247,8 +258,9 @@ With Claude Code:
 claude mcp add trace-graph -- trace-graph --repo /path/to/repo mcp
 ```
 
-The server never creates or refreshes the index; run `trace-graph analyze`
-first and after changes. Inputs, outputs and limits are in
+By default lookup tools read the last committed index without modifying it;
+call `graph_refresh` when `freshness.state` is `stale` or `missing_index`, or
+start the server with `--auto-refresh`. Inputs, outputs and limits are in
 [MCP server](docs/mcp.md).
 
 ## With the Trace CLI
@@ -297,9 +309,10 @@ the full method and what happens at the limits.
 
 | Situation | Index path |
 | --- | --- |
+| `--db PATH` | `PATH` |
+| `$TRACE_GRAPH_DB` (when `--db` is omitted) | `$TRACE_GRAPH_DB` |
 | Default | `<repo>/.trace-graph/graph.db` |
 | Trace project (`<repo>/.trace/trace.db` exists and there is no `.trace-graph/graph.db`) | `<repo>/.trace/graph/graph.db` |
-| `--db PATH` | `PATH` |
 
 The index is derived data. `trace-graph` creates its directory readable only
 by the owner. It holds file paths, symbol names, signatures (declaration

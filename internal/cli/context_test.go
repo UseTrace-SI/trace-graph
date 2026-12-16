@@ -217,7 +217,7 @@ func TestNewerSchemaRejectedByReadAndContext(t *testing.T) {
 	}
 	db.Close()
 
-	if rdb, err := openReadIndex(path); !errors.Is(err, store.ErrNewerSchema) {
+	if rdb, err := openReadIndex(context.Background(), path); !errors.Is(err, store.ErrNewerSchema) {
 		if rdb != nil {
 			rdb.Close()
 		}
@@ -225,5 +225,16 @@ func TestNewerSchemaRejectedByReadAndContext(t *testing.T) {
 	}
 	if _, err := codeContextFor(context.Background(), path, root, "", "Alpha", 10, false); !errors.Is(err, store.ErrNewerSchema) {
 		t.Fatalf("codeContextFor: expected ErrNewerSchema, got %v", err)
+	}
+}
+
+func TestRepositoryPathRejectsAbsoluteAndWindowsDrivePaths(t *testing.T) {
+	for _, bad := range []string{"/etc/passwd", "../outside.go", "..", "C:foo.go", "c:dir/foo.go", `C:\foo\bar.go`, "C:/foo/bar.go"} {
+		if got, err := repositoryPath(bad); err == nil {
+			t.Fatalf("repositoryPath(%q) accepted as %q", bad, got)
+		}
+	}
+	if got, err := repositoryPath("pkg/sub/file.go"); err != nil || got != "pkg/sub/file.go" {
+		t.Fatalf("repositoryPath valid path: got %q, %v", got, err)
 	}
 }

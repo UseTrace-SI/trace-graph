@@ -176,7 +176,10 @@ func TestSQLiteURICrossPlatformFormatting(t *testing.T) {
 	}{
 		{"/tmp/my project/a#1?b%2/graph.db", "mode=ro", "file:///tmp/my%20project/a%231%3Fb%252/graph.db?mode=ro"},
 		{`C:\Users\Alice Smith\proj#1\graph.db`, "mode=ro", "file:///C:/Users/Alice%20Smith/proj%231/graph.db?mode=ro"},
-		{`\\server\share\my dir\graph.db`, "mode=ro", "file:////server/share/my%20dir/graph.db?mode=ro"},
+		{`\\?\C:\Users\Alice Smith\graph.db`, "mode=ro", "file:///C:/Users/Alice%20Smith/graph.db?mode=ro"},
+		{`\\server\share\my dir\graph.db`, "mode=ro", "file://server/share/my%20dir/graph.db?mode=ro"},
+		{`//server/share/my dir/graph.db`, "mode=ro", "file://server/share/my%20dir/graph.db?mode=ro"},
+		{`\\?\UNC\server\share\my dir\graph.db`, "mode=ro", "file://server/share/my%20dir/graph.db?mode=ro"},
 	} {
 		if got := formatSQLiteFileURI(tc.path, tc.query); got != tc.want {
 			t.Errorf("formatSQLiteFileURI(%q, %q) = %q, want %q", tc.path, tc.query, got, tc.want)

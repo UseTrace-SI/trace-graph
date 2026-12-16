@@ -2,11 +2,13 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -30,18 +32,48 @@ func (d *watchDebounce) observe(signature string, stale bool, now time.Time) boo
 	}
 	if signature != d.signature {
 		d.signature, d.since = signature, now
-		return false
+		return d.quiet <= 0
 	}
 	return now.Sub(d.since) >= d.quiet
 }
 
 func (d *watchDebounce) reset() { d.signature, d.since = "", time.Time{} }
 
-// watchSignature identifies one stale state of the working tree. Counts and
-// the listed paths change when files keep changing, which restarts the
-// debounce period.
-func watchSignature(f graph.Freshness) string {
-	return fmt.Sprintf("%d/%d/%d/%s", f.Changed, f.Added, f.Removed, strings.Join(f.Paths, ","))
+// watchSignature identifies one stale state of the working tree, including a
+// size/mtime/content fingerprint of the differing paths so repeated edits to
+// the same file restart the debounce period.
+func watchSignature(repo string, f graph.Freshness) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "%s/%d/%d/%d/%s\x00", f.State, f.Changed, f.Added, f.Removed, f.Reason)
+	if repo != "" && len(f.Paths) > 0 {
+		if anchor, err := os.OpenRoot(repo); err == nil {
+			defer anchor.Close()
+			for _, rel := range f.Paths {
+				fmt.Fprintf(h, "%s=%s\x00", rel, watchFileFingerprint(anchor, filepath.FromSlash(rel)))
+			}
+		} else {
+			fmt.Fprintf(h, "%s\x00", strings.Join(f.Paths, ","))
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+func watchFileFingerprint(anchor *os.Root, rel string) string {
+	info, err := anchor.Lstat(rel)
+	if err != nil {
+		return "missing"
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Sprintf("mode:%d:%d", info.Mode(), info.ModTime().UnixNano())
+	}
+	f, err := anchor.Open(rel)
+	if err != nil {
+		return fmt.Sprintf("unreadable:%d:%d", info.Size(), info.ModTime().UnixNano())
+	}
+	defer f.Close()
+	sum := sha256.New()
+	n, _ := io.Copy(sum, io.LimitReader(f, 8*1024*1024+1))
+	return fmt.Sprintf("%d:%d:%d:%x", info.Size(), info.ModTime().UnixNano(), n, sum.Sum(nil))
 }
 
 // watchContext stops on Ctrl-C or SIGTERM.
@@ -73,7 +105,8 @@ func runAnalyzeWatch(ctx context.Context, db *sql.DB, repo string, interval, deb
 				fmt.Fprintf(errOut, "warning: checking for changes: %v\n", err)
 				continue
 			}
-			if !wait.observe(watchSignature(fresh), fresh.State == graph.FreshnessStale, now) {
+			needsRebuild := fresh.State == graph.FreshnessStale || fresh.State == graph.FreshnessMissing
+			if !wait.observe(watchSignature(repo, fresh), needsRebuild, now) {
 				continue
 			}
 			report, err := graph.AnalyzeRepoReport(ctx, repo, db)

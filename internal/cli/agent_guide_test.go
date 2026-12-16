@@ -205,3 +205,17 @@ func TestAgentGuideWriteFollowsSymlink(t *testing.T) {
 		t.Fatalf("link target not updated:\n%s", got)
 	}
 }
+
+func TestAgentGuideWriteCreatesMissingParentDirectories(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "nested", "subdir", "CLAUDE.md")
+	if out, err := runAgentGuide(t, "--format", "claude", "--write", file); err != nil {
+		t.Fatalf("write to nested path failed: %v\n%s", err, out)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), agentGuideBegin) {
+		t.Fatalf("created nested file missing managed block:\n%s", got)
+	}
+}

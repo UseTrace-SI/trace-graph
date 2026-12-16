@@ -9,18 +9,29 @@ what protects the index, and the limits.
 
 | Situation | Index path |
 | --- | --- |
+| `--db FILE` | `FILE` |
+| `$TRACE_GRAPH_DB` (when `--db` is omitted) | `$TRACE_GRAPH_DB` |
 | Default | `<repo>/.trace-graph/graph.db` |
 | Trace project: `<repo>/.trace/trace.db` exists and `<repo>/.trace-graph/graph.db` does not | `<repo>/.trace/graph/graph.db` |
-| `--db FILE` | `FILE` |
 
-Default paths are anchored to `--repo`, not to the current directory. A
-pre-existing `.trace-graph/graph.db` keeps taking precedence in a Trace
-project, so earlier data is not orphaned.
+When `--repo` is omitted inside a Git checkout, `trace-graph` walks upward to
+the Git working-tree root, so commands run from subdirectories share one index.
+An explicit `--repo DIR` is used as given and may select a subdirectory.
+Default paths are anchored to the resolved repository root, not to the current
+directory. A pre-existing `.trace-graph/graph.db` keeps taking precedence in a
+Trace project, so earlier data is not orphaned.
 
 The directory is created with mode `0700`. SQLite runs in WAL mode, so
 `graph.db-wal` and `graph.db-shm` files appear next to the database.
-`trace-graph` does not edit `.gitignore`: add `.trace-graph/` yourself when
-you use it standalone. The directory is never indexed either way.
+`trace-graph` does not edit `.gitignore`; instead, when an index is created
+inside a Git working tree and not already ignored by Git, it adds a local
+pattern to the repository's `.git/info/exclude` file (the whole `.trace-graph/`
+or `.trace/graph/` directory, or a custom DB file and its `-*` sidecars).
+Exclude writes are best-effort, confined via `os.OpenRoot` to a verified
+regular `.git` directory or linked worktree/submodule gitdir whose back-pointer
+matches the checkout, refuse symlinks at `.git`, `info`, or `exclude`, and
+serialize updates to avoid duplicate lines. The index directory is never
+indexed either way.
 
 The index is derived data. It stores file paths, symbol names, kinds, lines,
 signatures (declaration lines), relationships, content hashes and local
@@ -155,9 +166,14 @@ source directory, Git checkout or not.
 - **Isolated Git.** Every Git command (indexing, `cochange`, `compare`,
   `inspect changes`) drops ambient `GIT_*` variables, so a hook's `GIT_DIR`,
   `GIT_WORK_TREE`, `GIT_INDEX_FILE` or `GIT_CONFIG_*` cannot redirect it to
-  another repository, index or configuration. Indexing, `cochange` and
-  `compare` also run Git with `core.fsmonitor` disabled, lazy fetches
-  prohibited, replacement objects ignored and optional locks off.
+  another repository, index or configuration. Indexing, `cochange`, `compare`
+  and `inspect changes` run Git with `core.fsmonitor` disabled, lazy fetches
+  prohibited, replacement objects ignored and optional locks off; `inspect
+  changes` also passes `--no-ext-diff` and `--no-textconv`.
+- **Confined `.git/info/exclude` writes.** Local exclude patterns are written
+  through `os.OpenRoot` only inside a verified regular `.git` directory or
+  linked worktree/submodule gitdir that points back to the checkout; symlinks
+  at `.git`, `info`, or `exclude` are rejected rather than followed.
 - **Same-line collisions** are recorded as file warnings instead of failing
   the index; see
   [languages](languages.md#same-line-declarations).
@@ -178,7 +194,7 @@ change source files.
   cleaned on upgrade.
 - Schema 6 adds per-file stat keys.
 
-A new analyzer version (`inventory-v17`, `treesitter-v10`) triggers one full
+A new analyzer version (`inventory-v18`, `treesitter-v10`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits

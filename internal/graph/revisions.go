@@ -504,7 +504,7 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, rev
 			if !entry.regular() {
 				return stats, fmt.Errorf("committed go.mod must be regular")
 			}
-			data, err := batch.read(entry, 65536)
+			data, err := batch.read(entry, 1<<20)
 			if err != nil {
 				return stats, err
 			}

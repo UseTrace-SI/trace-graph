@@ -325,3 +325,58 @@ func TestSCIPDecoderCapsMaliciousInputs(t *testing.T) {
 		t.Fatal("expected error when total field cap exceeded")
 	}
 }
+
+func TestImportSCIPGuardsDanglingRelationsAndWindowsDrivePaths(t *testing.T) {
+	for _, bad := range []string{`C:\Windows\System32\evil.ts`, `C:/src/app.ts`, `c:relative.ts`, `/abs/path.ts`, `../escape.ts`} {
+		if got, ok := cleanSCIPPath(bad, nil); ok {
+			t.Fatalf("cleanSCIPPath(%q) accepted as %q", bad, got)
+		}
+	}
+	if got, ok := cleanSCIPPath(`src\app.ts`, nil); !ok || got != "src/app.ts" {
+		t.Fatalf("cleanSCIPPath valid relative path: got %q, %v", got, ok)
+	}
+
+	orig := maxSCIPRecords
+	maxSCIPRecords = 2
+	t.Cleanup(func() { maxSCIPRecords = orig })
+
+	repo := t.TempDir()
+	db, err := store.Open(filepath.Join(repo, "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const (
+		symA = "scip-go gomod app v0 pkg/A()."
+		symB = "scip-go gomod app v0 pkg/B()."
+		symC = "scip-go gomod app v0 pkg/C()." // dropped by maxSCIPRecords=2
+	)
+	var doc []byte
+	doc = append(doc, encodeBytesField(1, []byte("pkg/p.go"))...)
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(1, symA, scipRoleDef))...)
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(2, symB, 0))...)
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(3, symC, 0))...) // targets truncated symC
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(5, symB, scipRoleDef))...)
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(10, symC, scipRoleDef))...)
+	doc = append(doc, encodeBytesField(2, encodeSCIPOccurrence(11, symA, 0))...) // caller is truncated symC
+
+	scipFile := filepath.Join(repo, "capped.scip")
+	if err := os.WriteFile(scipFile, encodeBytesField(2, doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ImportSCIP(context.Background(), repo, scipFile, db)
+	if err != nil {
+		t.Fatalf("ImportSCIP: %v", err)
+	}
+	if !rep.Truncated || rep.Symbols != 2 || rep.Relations != 1 {
+		t.Fatalf("unexpected capped SCIP report: %+v", rep)
+	}
+	var dangling int
+	err = db.QueryRow(`SELECT count(*) FROM relation_targets t
+		WHERE t.from_id NOT IN (SELECT id FROM symbols)
+		   OR (t.to_id IS NOT NULL AND t.to_id NOT IN (SELECT id FROM symbols))`).Scan(&dangling)
+	if err != nil || dangling != 0 {
+		t.Fatalf("dangling relation_targets after truncation: %d (err=%v)", dangling, err)
+	}
+}

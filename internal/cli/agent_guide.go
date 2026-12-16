@@ -63,6 +63,9 @@ Running the command again with the same options changes nothing.`, Args: cobra.N
 			fmt.Fprintf(cmd.OutOrStdout(), "Agent guide in %s is up to date\n", outFile)
 			return nil
 		}
+		if err := os.MkdirAll(filepath.Dir(result.path), 0755); err != nil {
+			return err
+		}
 		if err := writeFileAtomic(result.path, result.content, result.mode); err != nil {
 			return err
 		}

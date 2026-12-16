@@ -346,3 +346,27 @@ func TestREADMEGitVersionMatchesRevisionCode(t *testing.T) {
 		t.Fatal("README does not document the older-Git fallback")
 	}
 }
+
+func TestRevisionAnalysisAcceptsGoModUpToOneMiB(t *testing.T) {
+	ctx := context.Background()
+	root := revisionTestRepo(t)
+	bigGoMod := "module example.com/bigmod\n\ngo 1.26\n" + strings.Repeat("// comment padding for large go.mod\n", 2500)
+	if len(bigGoMod) <= 65536 {
+		t.Fatalf("test go.mod too small: %d", len(bigGoMod))
+	}
+	revisionTestWrite(t, root, "go.mod", bigGoMod)
+	revisionTestWrite(t, root, "main.go", "package main\nfunc Main() {}\n")
+	commit := revisionTestCommit(t, root)
+	pair, err := PrepareRevisionPair(ctx, root, commit, commit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := pair.Analyze(ctx, "base", db); err != nil {
+		t.Fatalf("committed >64 KiB go.mod rejected: %v", err)
+	}
+}

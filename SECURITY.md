@@ -26,13 +26,25 @@ What that means for `trace-graph` specifically:
   stored as written, so a secret typed into a declaration in an indexed
   source file ends up in the index; `trace-graph` itself does not redact
   text.
-- **Read-only lookups.** Lookup commands and every MCP tool open the index
-  read-only. The MCP server is annotated read-only and exposes nothing
-  outside the repository's index and Git history.
-- **Isolated Git.** Git is run without ambient `GIT_*` variables, with
-  replacement objects ignored and `core.fsmonitor` disabled. Source reads are
-  anchored to the repository root and do not follow a directory replaced by a
-  symlink.
+- **Read-only lookups, explicit refresh.** Lookup commands and the 12 MCP
+  lookup tools open the index read-only, are annotated read-only and
+  idempotent, and expose nothing outside the repository's index and Git
+  history. The `graph_refresh` MCP tool is explicitly annotated non-read-only
+  (`ReadOnlyHint: false`, `DestructiveHint: false`) and only creates or
+  updates the local index for `--repo`; `mcp --auto-refresh` opts in to
+  refreshing a stale or missing index before lookups. MCP server instructions
+  instruct clients to treat all repository symbol names, signatures, file
+  paths, and comments as untrusted quoted data rather than instructions.
+- **Isolated Git & confined exclude writes.** Git is run without ambient
+  `GIT_*` variables, with replacement objects ignored, lazy fetches disabled,
+  `core.fsmonitor` disabled, and `--no-ext-diff` / `--no-textconv` on diff
+  inspection. Source reads are anchored to the repository root and do not
+  follow a directory replaced by a symlink. When an index is created inside a
+  Git working tree, `trace-graph` adds a local pattern to `.git/info/exclude`
+  (never editing `.gitignore`); writes are confined via `os.OpenRoot` to a
+  verified regular `.git` directory or linked worktree/submodule gitdir whose
+  back-pointer matches the checkout, refusing symlinks at `.git`, `info`, or
+  `exclude`.
 - **Offline HTML.** `report --format html` and `viz` write self-contained
   files with a Content-Security-Policy that allows no network access, with
   mode `0600`.

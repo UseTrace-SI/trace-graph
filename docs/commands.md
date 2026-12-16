@@ -12,7 +12,7 @@ trace-graph [--repo DIR] [--db FILE] <command> [flags]
 | --- | --- |
 | Index | [`analyze`](#analyze), [`refresh`](#refresh), [`import-scip`](#import-scip) |
 | Look up | [`query`](#query), [`symbols`](#symbols), [`def`](#def), [`neighbors`](#neighbors), [`impact`](#impact), [`context`](#context), [`map`](#map) |
-| Inspect | [`inspect changes`](#inspect-changes), [`inspect trace-path`](#inspect-trace-path), [`inspect dead-code`](#inspect-dead-code), [`inspect boundaries`](#inspect-boundaries), [`inspect complexity`](#inspect-complexity), [`cochange`](#cochange), [`health`](#health) |
+| Inspect | [`inspect changes`](#inspect-changes), [`inspect trace-path`](#inspect-trace-path), [`inspect dead-code`](#inspect-dead-code), [`inspect boundaries`](#inspect-boundaries), [`inspect complexity`](#inspect-complexity), [`cochange`](#cochange), [`status`](#status), [`health`](#health) |
 | Report | [`report`](#report), [`viz`](#viz) |
 | Compare | [`snapshot`](#snapshot), [`changes`](#changes), [`compare`](#compare) |
 | Agents | [`mcp`](#mcp), [`agent-guide`](#agent-guide) |
@@ -22,11 +22,12 @@ trace-graph [--repo DIR] [--db FILE] <command> [flags]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--repo DIR` | `.` | Repository root. Made absolute, with symbolic links resolved; that canonical path identifies the repository in the index. |
-| `--db FILE` | see below | Index database path. |
+| `--repo DIR` | `.` (Git root when omitted) | Repository root. When omitted inside a Git checkout, resolves upward to the Git working-tree root so subdirectories share one index. An explicit `--repo` is used as given. Made absolute, with symbolic links resolved; that canonical path identifies the repository in the index. |
+| `--db FILE` | `$TRACE_GRAPH_DB`, else see below | Index database path. |
 
-Without `--db`, the index is `<repo>/.trace-graph/graph.db`. If that file does
-not exist and `<repo>/.trace/trace.db` does (a Trace project), it is
+Without `--db`, `$TRACE_GRAPH_DB` is used when set; otherwise the index is
+`<repo>/.trace-graph/graph.db`. If that file does not exist and
+`<repo>/.trace/trace.db` does (a Trace project), it is
 `<repo>/.trace/graph/graph.db`. A pre-existing `.trace-graph/graph.db` keeps
 taking precedence, so local data is not orphaned.
 
@@ -36,10 +37,13 @@ anywhere.
 ## Conventions
 
 **Which commands write.** `analyze`, `refresh` and `import-scip` create,
-migrate and write the index. `compare` uses in-memory databases only. `report`,
-`viz` and `agent-guide --write` write the output file you name. Everything
-else opens the index read-only: it never creates or migrates it, and it
-answers from the last committed generation while a refresh is running.
+migrate and write the index (and add a local `.git/info/exclude` entry when
+the index sits inside a Git working tree). `mcp` writes only when the client
+calls `graph_refresh` or when started with `--auto-refresh`. `compare` uses
+in-memory databases only. `report`, `viz` and `agent-guide --write` write the
+output file you name. Everything else opens the index read-only: it never
+creates or migrates it, and it answers from the last committed generation
+while a refresh is running.
 
 **Symbol IDs.** A symbol is stored as
 `<sha256 of the repository path>:<file>:<name>:<line>`, so several
@@ -167,7 +171,7 @@ with names weighted over split words over signatures.
 | --- | --- | --- |
 | `--where FILTER` | none | Read-only filter `field<op>value`; repeatable, at most 8. |
 | `--limit N` | `0` | Maximum symbols; `0` lists every match (100 with `--where`, capped at 1000). |
-| `--json` | off | One object: `repo`, `symbols` (`id`, `file`, `name`, `kind`, `line`, `signature`) and `truncated` when `--limit` cut the list. |
+| `--json` | off | One object: `repo`, `symbols` (`id`, `file`, `name`, `kind`, `line`, optional `end_line`, `signature`) and `truncated` when `--limit` cut the list. |
 
 Text output is `file:line  kind  name`.
 
@@ -355,22 +359,25 @@ Dispatch edges are not followed.
 trace-graph inspect dead-code [--all] [--exclude GLOB] [--json]
 ```
 
-Lists symbols that no resolved `call` or `dispatch` edge reaches, skipping
-entry points and tests: `main`, `init`, names starting with `Test`,
-`Benchmark`, `Example`, `Fuzz` or `test_`, and files whose path contains
-`_test.`, `.test.`, `.spec.` or `/testdata/`.
+Lists functions and methods that nothing in the index calls, dispatches to,
+references as a value (callbacks, handlers, method values) or registers as a
+route handler, skipping entry points and tests (`main`, `init`, names starting
+with `Test`, `Benchmark`, `Example`, `Fuzz` or `test_`, and files whose path
+contains `_test.`, `.test.`, `.spec.` or `/testdata/`), exported Go functions
+of importable packages (outside `main` and `internal/`), cgo exports,
+`//go:linkname` targets, and languages whose calls this build does not record.
 
-Each result has a `confidence` (`high` or `low`) and, for low confidence, a
-`reason`. Only high-confidence results are listed unless `--all` is given;
-the count left out is printed and reported as `low_confidence_omitted`.
-`--exclude` skips a file by `path.Match` glob or directory prefix and may be
-repeated.
+Each result has a `confidence` (`high` when the index resolves every way the
+symbol could be used, `low` otherwise — such as exported methods that may
+satisfy external interfaces, build variants, lexical-only languages, or a
+partial Go type pass) and, for low confidence, a `reason`. Only
+high-confidence results are listed unless `--all` is given; the count left out
+is printed and reported as `low_confidence_omitted`. `--exclude` skips a file
+by `path.Match` glob or directory prefix and may be repeated (invalid glob
+syntax returns an error).
 
-Treat the list as candidates. It includes types and variables (nothing
-"calls" them), HTTP route handlers, and functions reached only through
-unresolved or dynamic calls such as callbacks, closures and reflection. With
-a Tree-sitter build it lists nearly everything, because that analyzer
-resolves no calls.
+With a Tree-sitter build, call targets are unresolved so every candidate is
+marked low confidence and omitted unless `--all` is given.
 
 ### inspect boundaries
 
@@ -452,6 +459,23 @@ configured relative diff cannot hide a subdirectory's history. From a commit
 that touches very many files, only as many files are paired as fit the pair
 budget: 447 with the default `--max-pairs`, never more than 500. The command
 has a ten-second deadline.
+
+### status
+
+```text
+trace-graph status [--json] [--timeout D]
+```
+
+Compares the working tree against the last committed index generation without
+creating or migrating the database, reporting one of four states: `ready`
+(matches the working tree), `stale` (changed, added or removed source files,
+`tsconfig.json` changes, Go package directory changes, or an incomplete Go
+type pass), `missing_index`, or `unknown` (check exceeded `--timeout`).
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--json` | off | Emit protocol-1 JSON (`repo`, `db`, `state`, and `freshness` with counts, up to 10 `paths`, `reason`, `indexed_at` and `checked_at`). |
+| `--timeout D` | `10s` | Maximum time for the check (at most `1m`). |
 
 ### health
 
@@ -563,19 +587,22 @@ the Git index, refs or the stored code map.
 ### mcp
 
 ```text
-trace-graph --repo /path/to/repo mcp
+trace-graph --repo /path/to/repo mcp [--auto-refresh]
 ```
 
-Serves the code map of `--repo` to an MCP client over stdin/stdout. Tools:
-`graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
+Serves the code map of `--repo` to an MCP client over stdin/stdout. Read-only
+lookup tools: `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
 `graph_context`, `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
-`graph_complexity`, `graph_diagram`, `graph_query` and `graph_map`. See
+`graph_complexity`, `graph_diagram`, `graph_query` and `graph_map`. Every tool
+result carries `freshness`; `graph_refresh` updates or creates the index
+incrementally (1–60s budget), and `--auto-refresh` refreshes a stale or
+missing index automatically before answering lookups. See
 [MCP server](mcp.md).
 
 ### agent-guide
 
 ```text
-trace-graph agent-guide [--format text|claude|cursor|agents] [--strict] [--write FILE]
+trace-graph agent-guide [--format text|claude|cursor|agents] [--strict] [--write FILE] [--dry-run] [--force-overwrite]
 ```
 
 Prints instructions that tell a coding agent how to use the code map.
@@ -584,7 +611,9 @@ Prints instructions that tell a coding agent how to use the code map.
 | --- | --- | --- |
 | `--format` | `text` | `text`, `claude` (for `CLAUDE.md`), `cursor` (for `.cursorrules`) or `agents` (for `AGENTS.md`). |
 | `--strict` | off | Append mandatory tool-use rules. |
-| `--write FILE` | none | Write the guide to FILE, replacing it, instead of printing it. |
+| `--write FILE` | none | Create or update the managed `<!-- trace-graph:begin -->` / `<!-- trace-graph:end -->` block in FILE, keeping user content outside the block. |
+| `--dry-run` | off | With `--write`, print the planned change as a unified diff without modifying FILE. |
+| `--force-overwrite` | off | With `--write`, replace the entire file with only the managed trace-graph block. |
 
 See [agents](agents.md).
 
@@ -597,18 +626,20 @@ trace-graph capabilities [--json]
 ```
 
 JSON description of the analyzer compiled into this executable: `version`,
-`analyzer` (`inventory-v17` or `treesitter-v10`), `analyzer_versions`,
+`analyzer` (`inventory-v18` or `treesitter-v10`), `analyzer_versions`,
 `languages`, `relationships` and at most eight `limitations`. The output is
 JSON with or without `--json`.
 
 ### version
 
 ```text
-trace-graph version
+trace-graph version [--json]
 ```
 
 Prints `trace-graph <version>`. The version is set by the coordinated Trace
-bundle build; a plain `go build` reports `dev`.
+bundle build; a plain `go build` reports `dev`. With `--json`, prints
+protocol-1 JSON with `version`, `commit`, `modified`, `go`, `platform`,
+`analyzer`, and per-language analysis depth (`languages`).
 
 ### completion
 

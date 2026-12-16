@@ -457,7 +457,7 @@ func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 		}
 		sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 		for _, entry := range entries {
-			if strings.HasSuffix(entry.Name(), ".go") {
+			if strings.EqualFold(filepath.Ext(entry.Name()), ".go") {
 				fmt.Fprintf(h, "%s\x00%d\x00", entry.Name(), entry.Type())
 			}
 		}
@@ -555,10 +555,13 @@ func readUnchangedGoSources(root string, sources []goSource) ([]goSource, error)
 			if file == nil {
 				continue
 			}
-			source.src, err = io.ReadAll(io.LimitReader(file, 8*1024*1024))
+			source.src, err = io.ReadAll(io.LimitReader(file, 8*1024*1024+1))
 			file.Close()
 			if err != nil {
 				return nil, err
+			}
+			if len(source.src) > 8*1024*1024 {
+				return nil, fmt.Errorf("source exceeds 8 MiB: %s", source.rel)
 			}
 			if source.src == nil {
 				source.src = []byte{}

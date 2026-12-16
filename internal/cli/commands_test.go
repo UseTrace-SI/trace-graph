@@ -58,6 +58,17 @@ func TestSymbolsQueryDefAndVersionCommands(t *testing.T) {
 	if got := run("capabilities"); !strings.Contains(got, `"analyzer"`) {
 		t.Fatalf("capabilities missing analyzer: %s", got)
 	}
+	capsOut := run("capabilities")
+	wantAnalyzer := graph.Capabilities().Analyzer
+	if !strings.Contains(capsOut, `"`+wantAnalyzer+`"`) {
+		t.Fatalf("capabilities missing active analyzer %q: %s", wantAnalyzer, capsOut)
+	}
+	if !strings.HasPrefix(wantAnalyzer, "treesitter") && wantAnalyzer != "inventory-v18" {
+		t.Fatalf("default analyzer = %q, want inventory-v18", wantAnalyzer)
+	}
+	if !strings.Contains(capsOut, `"analyzer_versions":["inventory-v18","treesitter-v10"]`) {
+		t.Fatalf("capabilities analyzer_versions drifted: %s", capsOut)
+	}
 }
 
 // symbols, query, neighbors and def opened the index through the migrating

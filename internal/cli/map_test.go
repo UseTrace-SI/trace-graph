@@ -24,7 +24,7 @@ func TestRepoMapFitsEveryBudget(t *testing.T) {
 	}
 	runContextCLI(t, root, dbFile, "refresh")
 
-	db, err := openReadIndex(dbFile)
+	db, err := openReadIndex(t.Context(), dbFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestRepoMapOmitsOrphanEmptyFileHeaders(t *testing.T) {
 		}
 	}
 	runContextCLI(t, root, dbFile, "refresh")
-	db, err := openReadIndex(dbFile)
+	db, err := openReadIndex(t.Context(), dbFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +126,7 @@ func TestRepoMapEmptyIndex(t *testing.T) {
 	}
 	dbFile := filepath.Join(t.TempDir(), "graph.db")
 	runContextCLI(t, root, dbFile, "refresh")
-	db, err := openReadIndex(dbFile)
+	db, err := openReadIndex(t.Context(), dbFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,7 @@ func TestRepoMapLargeRepositoryOmitsAndReports(t *testing.T) {
 		}
 	}
 	runContextCLI(t, root, dbFile, "refresh")
-	db, err := openReadIndex(dbFile)
+	db, err := openReadIndex(t.Context(), dbFile)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -21,7 +21,6 @@ import (
 const (
 	maxSCIPBytes         = 64 << 20 // 64 MiB
 	maxSCIPDocuments     = 100000
-	maxSCIPRecords       = 500000
 	maxSCIPOccurrences   = 2000000
 	maxSCIPSymbolInfos   = 1000000
 	maxSCIPRelationships = 1000000
@@ -29,6 +28,9 @@ const (
 	maxSCIPRangeElems    = 64
 	scipRoleDef          = 1
 )
+
+// maxSCIPRecords bounds imported symbols and relations each; tests lower it.
+var maxSCIPRecords = 500000
 
 // SCIPReport summarizes an imported SCIP index.
 type SCIPReport struct {
@@ -235,6 +237,10 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 		if fromID == "" || toID == "" || fromID == toID {
 			return nil
 		}
+		if !writtenSyms[fromID] || !writtenSyms[toID] {
+			report.Truncated = true
+			return nil
+		}
 		if line < 1 {
 			line = 1
 		}
@@ -325,8 +331,15 @@ func ImportSCIP(ctx context.Context, repo, scipPath string, db *sql.DB) (SCIPRep
 	return report, nil
 }
 
+func hasWindowsVolume(raw string) bool {
+	if filepath.VolumeName(raw) != "" {
+		return true
+	}
+	return len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':'
+}
+
 func cleanSCIPPath(raw string, ignored func(string) bool) (string, bool) {
-	if raw == "" || strings.ContainsRune(raw, 0) {
+	if raw == "" || strings.ContainsRune(raw, 0) || hasWindowsVolume(raw) {
 		return "", false
 	}
 	clean := pathpkg.Clean(strings.ReplaceAll(raw, "\\", "/"))

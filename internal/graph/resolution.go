@@ -1,9 +1,12 @@
 package graph
 
-import "strings"
+import (
+	"path/filepath"
+	"strings"
+)
 
 func goBuildFilename(name string) bool {
-	return strings.HasSuffix(name, ".go") && !strings.HasPrefix(name, "_") && !strings.HasPrefix(name, ".")
+	return strings.EqualFold(filepath.Ext(name), ".go") && !strings.HasPrefix(name, "_") && !strings.HasPrefix(name, ".")
 }
 
 // goTypeSourceBudget bounds the Go source retained for package-wide type

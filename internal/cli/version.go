@@ -14,7 +14,7 @@ import (
 
 // Version is set at build time, for example:
 //
-//	go build -ldflags "-X github.com/UseTrace-SI/trace-graph/internal/cli.Version=0.0.1" ./cmd/trace-graph
+//	go build -ldflags "-X github.com/UseTrace-SI/trace-graph/internal/cli.Version=0.0.2" ./cmd/trace-graph
 //
 // The coordinated Trace bundle build sets it too. Without it, the module
 // version recorded by "go install module@version" is used, and "dev"

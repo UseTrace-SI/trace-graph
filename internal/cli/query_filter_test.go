@@ -138,3 +138,47 @@ func TestQueryWhereIsReadOnlyLimitedAndParameterized(t *testing.T) {
 		t.Fatalf("empty query: %v", err)
 	}
 }
+
+func TestQueryAndSymbolsExposeEndLineJSON(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(t.TempDir(), "graph.db")
+	src := "package p\n\nfunc MultiLine() {\n\t_ = 1\n\t_ = 2\n}\n"
+	if err := os.WriteFile(filepath.Join(root, "multi.go"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runContextCLI(t, root, dbFile, "refresh")
+
+	for _, args := range [][]string{
+		{"query", "--where", "file=multi.go", "--json"},
+		{"query", "MultiLine", "--json"},
+		{"symbols", "--json"},
+	} {
+		out := runContextCLI(t, root, dbFile, args...)
+		var list symbolList
+		if err := json.Unmarshal(out, &list); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		if len(list.Symbols) != 1 {
+			t.Fatalf("%v: got %+v", args, list.Symbols)
+		}
+		s := list.Symbols[0]
+		if s.Name != "MultiLine" || s.Line != 3 || s.EndLine != 6 {
+			t.Fatalf("%v: expected line=3 end_line=6, got %+v (raw=%s)", args, s, out)
+		}
+		if !strings.Contains(string(out), `"end_line":6`) {
+			t.Fatalf("%v: JSON missing end_line: %s", args, out)
+		}
+	}
+
+	// Zero EndLine must be omitted in JSON to preserve omitempty snapshots.
+	raw, err := json.Marshal(codeSymbol{ID: "a.go:F:1", File: "a.go", Name: "F", Kind: "func", Line: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "end_line") {
+		t.Fatalf("zero end_line was not omitted: %s", raw)
+	}
+}

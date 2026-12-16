@@ -143,3 +143,158 @@ func TestRunGitDiffUnbornHEADWithUnstagedChanges(t *testing.T) {
 		}
 	}
 }
+
+func TestRunGitDiffDisablesTextconv(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(t.TempDir(), "textconv-executed")
+	git := func(args ...string) {
+		t.Helper()
+		c := exec.Command("git", append([]string{"-C", root}, args...)...)
+		c.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	git("init", "-q")
+	if err := os.WriteFile(filepath.Join(root, ".gitattributes"), []byte("*.go diff=evil\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// If textconv runs, it creates marker and fails the diff.
+	git("config", "diff.evil.textconv", "sh -c 'echo ran > \"$1\"; exit 1' _ "+filepath.ToSlash(marker))
+
+	// Case 1: unborn HEAD
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Unborn() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "a.go")
+	diff, err := runGitDiff(context.Background(), root)
+	if err != nil {
+		t.Fatalf("runGitDiff unborn HEAD failed (textconv may have run): %v", err)
+	}
+	if !strings.Contains(diff, "func Unborn()") {
+		t.Fatalf("unexpected unborn diff: %s", diff)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("textconv executed on unborn HEAD")
+	}
+
+	// Case 2: committed HEAD with working-tree edit
+	git("add", ".gitattributes", "a.go")
+	git("commit", "-qm", "init")
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc Unborn() {}\nfunc Edited() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	diff, err = runGitDiff(context.Background(), root)
+	if err != nil {
+		t.Fatalf("runGitDiff HEAD failed (textconv may have run): %v", err)
+	}
+	if !strings.Contains(diff, "func Edited()") {
+		t.Fatalf("unexpected HEAD diff: %s", diff)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("textconv executed on HEAD diff")
+	}
+}
+
+func TestParseGitDiffIgnoresHunkBodyMarkerLines(t *testing.T) {
+	diff := strings.Join([]string{
+		"diff --git a/schema.sql b/schema.sql",
+		"index 1111111..2222222 100644",
+		"--- a/schema.sql",
+		"+++ b/schema.sql",
+		"@@ -2,2 +2,1 @@",
+		"--- deleted SQL comment",
+		"-SELECT 1;",
+		"+SELECT 2;",
+		"@@ -10,0 +9,2 @@",
+		"+++ added plus-plus line",
+		"+SELECT 3;",
+		"@@ -20 +21 @@",
+		"-OLD",
+		"+NEW",
+		"diff --git a/counter.lua b/counter.lua",
+		"index 3333333..4444444 100644",
+		"--- a/counter.lua",
+		"+++ b/counter.lua",
+		"@@ -1 +1 @@",
+		"--- lua comment",
+		"+++ counter",
+		"@@ -5 +5 @@",
+		"-a",
+		"+b",
+	}, "\n") + "\n"
+
+	hunks := parseGitDiff(diff)
+	if len(hunks) != 5 {
+		t.Fatalf("got %d hunks, want 5: %+v", len(hunks), hunks)
+	}
+	for i := 0; i < 3; i++ {
+		if hunks[i].OldFile != "schema.sql" || hunks[i].NewFile != "schema.sql" {
+			t.Fatalf("hunk %d corrupted file attribution: %+v", i, hunks[i])
+		}
+	}
+	for i := 3; i < 5; i++ {
+		if hunks[i].OldFile != "counter.lua" || hunks[i].NewFile != "counter.lua" {
+			t.Fatalf("hunk %d corrupted file attribution: %+v", i, hunks[i])
+		}
+	}
+}
+
+func TestInspectDeadCodeRejectsInvalidExcludeGlobAndBoundariesDeterministic(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(t.TempDir(), "graph.db")
+	if err := os.MkdirAll(filepath.Join(root, "a"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "b"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/btest\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "b", "b.go"), []byte("package b\nfunc Zeta() {}\nfunc Alpha() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a", "a.go"), []byte("package a\nimport \"example.com/btest/b\"\nfunc Caller() {\n\tb.Zeta()\n\tb.Alpha()\n\tb.Alpha()\n}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runContextCLI(t, root, dbFile, "refresh")
+
+	// Invalid glob pattern in dead-code --exclude must return an error.
+	var out bytes.Buffer
+	cmd := newRoot()
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--repo", root, "--db", dbFile, "inspect", "dead-code", "--exclude", "["})
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "invalid exclude pattern") {
+		t.Fatalf("expected invalid exclude pattern error, got err=%v out=%s", err, out.String())
+	}
+
+	// Deterministic ordering of cross-boundary calls with same FromBoundary/ToBoundary/From.
+	if !strings.HasPrefix(graph.Capabilities().Analyzer, "treesitter") {
+		var rep boundariesReport
+		raw := runContextCLI(t, root, dbFile, "inspect", "boundaries", "--json")
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatal(err)
+		}
+		if len(rep.CrossBoundaryCalls) != 3 {
+			t.Fatalf("expected 3 cross-boundary calls, got %+v", rep.CrossBoundaryCalls)
+		}
+		c := rep.CrossBoundaryCalls
+		if c[0].To != "Alpha" || c[0].Line != 5 || c[1].To != "Alpha" || c[1].Line != 6 || c[2].To != "Zeta" || c[2].Line != 4 {
+			t.Fatalf("cross-boundary calls not deterministically sorted by To/File/Line: %+v", c)
+		}
+	}
+}

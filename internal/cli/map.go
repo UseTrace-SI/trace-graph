@@ -73,7 +73,7 @@ The token estimate is four bytes per token, not a model tokenizer.`, Args: cobra
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}

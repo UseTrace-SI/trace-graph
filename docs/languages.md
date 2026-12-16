@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v17`) | Tree-sitter build (`treesitter-v10`) |
+| Language (extensions) | Default build (`inventory-v18`) | Tree-sitter build (`treesitter-v10`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -82,8 +82,11 @@ never loaded, so their types are unknown.
   and receivers taken from declarations, literals and local conversions
   (package-level types only) remain the result for files the pass does not
   check.
-- **Closures.** Calls inside closures are omitted from the enclosing
-  function's calls.
+- **Closures & initializers.** Calls inside closures (func literals) are
+  attributed to the enclosing function or method, and calls inside
+  package-level variable initializers are attributed to that variable.
+  References to functions and method values used as callbacks or handlers are
+  recorded as `reference` edges.
 - **Routes.** HTTP routes registered with net/http or gorilla
   `HandleFunc`/`Handle` (Go 1.22 `"GET /path"` patterns give the method), and
   chi, gin and echo verb methods with a literal path, become `route` edges
@@ -102,8 +105,9 @@ Consequences worth knowing:
 
 - Calls into the standard library and dependencies are `unresolved`, so
   `unresolved_calls` in `health` is large for ordinary Go code.
-- A call made inside a closure (for example a callback registered with a
-  framework) is not attributed to the function that contains the closure.
+- Calls through dynamic function values, unnamed interfaces, or reflection
+  stay `dynamic` or `unresolved`; calls inside Go closures are attributed to
+  their enclosing function.
 - Code behind other build tags, operating systems or cgo keeps syntax
   evidence only.
 

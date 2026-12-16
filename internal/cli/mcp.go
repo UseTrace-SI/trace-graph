@@ -2,9 +2,12 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -58,7 +61,15 @@ it first.`, RunE: func(cmd *cobra.Command, _ []string) error {
 
 type mcpOptions struct{ autoRefresh bool }
 
+type sharedReadDB struct {
+	db   *sql.DB
+	info os.FileInfo
+	refs int
+	dead bool
+}
+
 type mcpServer struct {
+	*mcp.Server
 	repo, db string
 	options  mcpOptions
 	// refreshing serializes refreshes from concurrent tool calls.
@@ -66,17 +77,25 @@ type mcpServer struct {
 	freshMu    sync.Mutex
 	fresh      graph.Freshness
 	freshAt    time.Time
+	// readMu guards the shared read-only SQLite pool and its refcounted lifecycle.
+	readMu     sync.Mutex
+	readHandle *sharedReadDB
+	readGen    uint64
+	closed     bool
+	// openReadIndexFn defaults to openReadIndex and may be overridden in tests.
+	openReadIndexFn func(context.Context, string) (*sql.DB, error)
 }
 
-func newMCPServer(repo, db string) *mcp.Server {
+func newMCPServer(repo, db string) *mcpServer {
 	return newMCPServerOptions(repo, db, mcpOptions{})
 }
 
-func newMCPServerOptions(repo, db string, options mcpOptions) *mcp.Server {
+func newMCPServerOptions(repo, db string, options mcpOptions) *mcpServer {
 	s := &mcpServer{repo: repo, db: db, options: options}
 	server := mcp.NewServer(&mcp.Implementation{Name: "trace-graph", Version: buildVersion()}, &mcp.ServerOptions{
 		Instructions: mcpServerInstructions,
 	})
+	s.Server = server
 	readOnly := func(title string) *mcp.ToolAnnotations {
 		closed := false
 		return &mcp.ToolAnnotations{Title: title, ReadOnlyHint: true, IdempotentHint: true, OpenWorldHint: &closed}
@@ -116,7 +135,159 @@ func newMCPServerOptions(repo, db string, options mcpOptions) *mcp.Server {
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_refresh", Annotations: &mcp.ToolAnnotations{Title: "Refresh the index", ReadOnlyHint: false, DestructiveHint: &closed, IdempotentHint: true, OpenWorldHint: &closed}, Description: "Update the code map index from the working tree, creating it if needed. Only files whose content changed since the last index are analyzed again. " +
 		"max_seconds bounds the work (1-60, default 60); a refresh that does not finish in time changes nothing and returns an error. " +
 		"Call it when a result's freshness.state is stale or missing_index."}, containTool("graph_refresh", s.refresh))
-	return server
+	return s
+}
+
+// Run serves the MCP protocol over t and closes the shared read-only database
+// pool when the session ends.
+func (s *mcpServer) Run(ctx context.Context, t mcp.Transport) error {
+	defer s.Close()
+	return s.Server.Run(ctx, t)
+}
+
+// Close releases the server's shared read-only SQLite connection pool. Any
+// in-flight tool call finishes cleanly and closes the retired pool when done.
+func (s *mcpServer) Close() error {
+	s.readMu.Lock()
+	s.closed = true
+	s.readGen++
+	var toClose *sql.DB
+	if s.readHandle != nil {
+		h := s.readHandle
+		s.readHandle = nil
+		h.dead = true
+		if h.refs == 0 {
+			toClose = h.db
+		}
+	}
+	s.readMu.Unlock()
+	if toClose != nil {
+		return toClose.Close()
+	}
+	return nil
+}
+
+// resetReadDB retires the current shared read-only pool so the next lookup
+// opens a fresh pool (for example after graph_refresh migrates or creates the
+// database).
+func (s *mcpServer) resetReadDB() {
+	s.readMu.Lock()
+	s.readGen++
+	var toClose *sql.DB
+	if s.readHandle != nil {
+		h := s.readHandle
+		s.readHandle = nil
+		h.dead = true
+		if h.refs == 0 {
+			toClose = h.db
+		}
+	}
+	s.readMu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+// acquireReadDB returns a refcounted handle to the shared read-only SQLite
+// pool, reopening it automatically if the database file was replaced on disk.
+func (s *mcpServer) acquireReadDB(ctx context.Context) (*sharedReadDB, error) {
+	path, err := filepath.Abs(s.db)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		s.resetReadDB()
+		return nil, fmt.Errorf("read index (run trace-graph refresh first): %w", err)
+	}
+	s.readMu.Lock()
+	if s.closed {
+		s.readMu.Unlock()
+		return nil, fmt.Errorf("mcp server closed")
+	}
+	if s.readHandle != nil && os.SameFile(s.readHandle.info, info) {
+		h := s.readHandle
+		h.refs++
+		s.readMu.Unlock()
+		return h, nil
+	}
+	var oldDB *sql.DB
+	if s.readHandle != nil {
+		old := s.readHandle
+		s.readHandle = nil
+		old.dead = true
+		if old.refs == 0 {
+			oldDB = old.db
+		}
+		s.readGen++
+	}
+	gen := s.readGen
+	openFn := s.openReadIndexFn
+	s.readMu.Unlock()
+	if oldDB != nil {
+		_ = oldDB.Close()
+	}
+
+	if openFn == nil {
+		openFn = openReadIndex
+	}
+	newDB, err := openFn(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	afterInfo, afterErr := os.Stat(path)
+
+	s.readMu.Lock()
+	if s.closed {
+		s.readMu.Unlock()
+		if newDB != nil {
+			_ = newDB.Close()
+		}
+		return nil, fmt.Errorf("mcp server closed")
+	}
+	if s.readGen == gen && afterErr == nil && os.SameFile(info, afterInfo) {
+		h := &sharedReadDB{db: newDB, info: afterInfo, refs: 1}
+		s.readHandle = h
+		s.readGen++
+		s.readMu.Unlock()
+		return h, nil
+	}
+	if afterErr == nil && s.readHandle != nil && os.SameFile(s.readHandle.info, afterInfo) {
+		h := s.readHandle
+		h.refs++
+		s.readMu.Unlock()
+		if newDB != nil {
+			_ = newDB.Close()
+		}
+		return h, nil
+	}
+	s.readMu.Unlock()
+	return &sharedReadDB{db: newDB, info: info, refs: 1, dead: true}, nil
+}
+
+func (s *mcpServer) releaseReadDB(h *sharedReadDB) {
+	if h == nil {
+		return
+	}
+	s.readMu.Lock()
+	h.refs--
+	var toClose *sql.DB
+	if h.dead && h.refs == 0 {
+		toClose = h.db
+	}
+	s.readMu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
+func (s *mcpServer) withReadDB(ctx context.Context, fn func(*sql.DB) error) error {
+	h, err := s.acquireReadDB(ctx)
+	if err != nil {
+		return err
+	}
+	defer s.releaseReadDB(h)
+	return fn(h.db)
 }
 
 // freshness compares the index with the working tree, reusing a result
@@ -125,11 +296,23 @@ func (s *mcpServer) freshness(ctx context.Context) *graph.Freshness {
 	s.freshMu.Lock()
 	defer s.freshMu.Unlock()
 	if s.freshAt.IsZero() || time.Since(s.freshAt) >= mcpFreshnessTTL {
-		ctx, cancel := context.WithTimeout(ctx, mcpFreshnessTimeout)
+		fctx, cancel := context.WithTimeout(ctx, mcpFreshnessTimeout)
 		defer cancel()
-		fresh, err := indexFreshness(ctx, s.repo, s.db)
-		if err != nil {
+		var fresh graph.Freshness
+		h, err := s.acquireReadDB(fctx)
+		if err == nil {
+			defer s.releaseReadDB(h)
+		}
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			fresh = graph.Freshness{State: graph.FreshnessMissing, Paths: []string{}, CheckedAt: time.Now().UnixMilli()}
+		case err != nil:
 			fresh = graph.Freshness{State: graph.FreshnessUnknown, Reason: err.Error(), Paths: []string{}, CheckedAt: time.Now().UnixMilli()}
+		default:
+			fresh, err = graph.CheckFreshness(fctx, s.repo, h.db)
+			if err != nil {
+				fresh = graph.Freshness{State: graph.FreshnessUnknown, Reason: err.Error(), Paths: []string{}, CheckedAt: time.Now().UnixMilli()}
+			}
 		}
 		s.fresh, s.freshAt = fresh, time.Now()
 	}
@@ -174,7 +357,10 @@ func (s *mcpServer) runRefresh(ctx context.Context, budget time.Duration) (graph
 }
 
 func (s *mcpServer) runRefreshLocked(ctx context.Context, budget time.Duration) (graph.Report, error) {
-	defer s.forgetFreshness()
+	defer func() {
+		s.resetReadDB()
+		s.forgetFreshness()
+	}()
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	db, err := openWriteIndex(s.repo, s.db)
@@ -199,6 +385,7 @@ type mcpRefreshOutput struct {
 	Analyzed       int                 `json:"analyzed"`
 	SymbolsUpdated int                 `json:"symbols_updated"`
 	FileWarnings   []graph.FileWarning `json:"file_warnings,omitempty"`
+	Truncated      bool                `json:"truncated,omitempty"`
 	Freshness      *graph.Freshness    `json:"freshness,omitempty"`
 }
 
@@ -215,7 +402,8 @@ func (s *mcpServer) refresh(ctx context.Context, _ *mcp.CallToolRequest, in mcpR
 		return nil, mcpRefreshOutput{}, fmt.Errorf("index not updated: %w", err)
 	}
 	out := mcpRefreshOutput{Repo: s.repo, Status: "ready", Files: report.Files, Read: report.Read, Analyzed: report.Analyzed, SymbolsUpdated: report.Symbols, FileWarnings: report.Warnings, Freshness: s.freshness(ctx)}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.FileWarnings, new(bool)) })
+	_, err = fitMCPSlice(&out, &out.FileWarnings, &out.Truncated)
+	return nil, out, err
 }
 
 func mcpLimit(limit, fallback, maximum int) (int, error) {
@@ -228,18 +416,59 @@ func mcpLimit(limit, fallback, maximum int) (int, error) {
 	return limit, nil
 }
 
-// fitMCP drops trailing list entries until out encodes within maxMCPBytes.
-// shorten removes one entry and reports false when nothing is left to drop.
-func fitMCP(out any, shorten func() bool) error {
-	for {
-		encoded, err := json.Marshal(out)
+// fitMCPCount finds the largest n in [0, total] such that apply(n) keeps out's
+// JSON encoding within maxMCPBytes, using binary search in O(log total)
+// marshals. It returns ok=false when even apply(0) exceeds maxMCPBytes so a
+// caller with another reducible field can trim that next.
+func fitMCPCount(out any, total int, apply func(n int), onTruncate func()) (bool, error) {
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return false, err
+	}
+	if len(encoded) <= maxMCPBytes {
+		return true, nil
+	}
+	if total <= 0 {
+		return false, nil
+	}
+	if onTruncate != nil {
+		onTruncate()
+	}
+	apply(0)
+	encoded, err = json.Marshal(out)
+	if err != nil {
+		return false, err
+	}
+	if len(encoded) > maxMCPBytes {
+		return false, nil
+	}
+	lo, hi := 0, total-1
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		apply(mid)
+		encoded, err = json.Marshal(out)
 		if err != nil {
-			return err
+			return false, err
 		}
-		if len(encoded) <= maxMCPBytes || !shorten() {
-			return nil
+		if len(encoded) <= maxMCPBytes {
+			lo = mid
+		} else {
+			hi = mid - 1
 		}
 	}
+	apply(lo)
+	return true, nil
+}
+
+// fitMCPSlice shortens *list from the end using binary search until out encodes
+// within maxMCPBytes, setting *truncated when any element is dropped.
+func fitMCPSlice[T any](out any, list *[]T, truncated *bool) (bool, error) {
+	full := *list
+	return fitMCPCount(out, len(full), func(n int) {
+		*list = full[:n]
+	}, func() {
+		*truncated = true
+	})
 }
 
 type mcpSearchInput struct {
@@ -270,16 +499,16 @@ func (s *mcpServer) search(ctx context.Context, _ *mcp.CallToolRequest, in mcpSe
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpSymbolsOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpSymbolsOutput{}, err
-	}
-	symbols, ok, err := searchSymbols(ctx, db, s.repo, in.Query, path, limit+1)
-	if err != nil {
+	var symbols []codeSymbol
+	var ok bool
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		symbols, ok, err = searchSymbols(ctx, db, s.repo, in.Query, path, limit+1)
+		return err
+	}); err != nil {
 		return nil, mcpSymbolsOutput{}, err
 	}
 	if !ok {
@@ -289,7 +518,8 @@ func (s *mcpServer) search(ctx context.Context, _ *mcp.CallToolRequest, in mcpSe
 	if len(out.Symbols) > limit {
 		out.Symbols, out.Truncated = out.Symbols[:limit], true
 	}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Symbols, &out.Truncated) })
+	_, err = fitMCPSlice(&out, &out.Symbols, &out.Truncated)
+	return nil, out, err
 }
 
 type mcpNameInput struct {
@@ -308,23 +538,23 @@ func (s *mcpServer) def(ctx context.Context, _ *mcp.CallToolRequest, in mcpNameI
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpSymbolsOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpSymbolsOutput{}, err
-	}
-	defs, err := lookupDefinitions(ctx, db, s.repo, in.Name, limit+1)
-	if err != nil {
+	var defs []codeSymbol
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		defs, err = lookupDefinitions(ctx, db, s.repo, in.Name, limit+1)
+		return err
+	}); err != nil {
 		return nil, mcpSymbolsOutput{}, err
 	}
 	out := mcpSymbolsOutput{Repo: s.repo, Symbols: defs, Freshness: fresh}
 	if len(out.Symbols) > limit {
 		out.Symbols, out.Truncated = out.Symbols[:limit], true
 	}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Symbols, &out.Truncated) })
+	_, err = fitMCPSlice(&out, &out.Symbols, &out.Truncated)
+	return nil, out, err
 }
 
 type mcpSymbolInput struct {
@@ -350,16 +580,15 @@ func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mc
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpNeighborsOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpNeighborsOutput{}, err
-	}
-	result, err := lookupNeighbors(ctx, db, s.repo, in.Symbol, limit+1)
-	if err != nil {
+	var result neighborsResult
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		result, err = lookupNeighbors(ctx, db, s.repo, in.Symbol, limit+1)
+		return err
+	}); err != nil {
 		return nil, mcpNeighborsOutput{}, err
 	}
 	out := mcpNeighborsOutput{Repo: s.repo, neighborsResult: result, Freshness: fresh}
@@ -369,9 +598,12 @@ func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mc
 	if len(out.Callers) > limit {
 		out.Callers, out.Truncated = out.Callers[:limit], true
 	}
-	return nil, out, fitMCP(&out, func() bool {
-		return dropLast(&out.Callers, &out.Truncated) || dropLast(&out.Definitions, &out.Truncated)
-	})
+	ok, err := fitMCPSlice(&out, &out.Callers, &out.Truncated)
+	if err != nil || ok {
+		return nil, out, err
+	}
+	_, err = fitMCPSlice(&out, &out.Definitions, &out.Truncated)
+	return nil, out, err
 }
 
 type mcpImpactInput struct {
@@ -399,17 +631,17 @@ func (s *mcpServer) impact(ctx context.Context, _ *mcp.CallToolRequest, in mcpIm
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, impactReport{}, err
-	}
-	defer db.Close()
-	out, err := impactFor(ctx, db, s.repo, in.Symbol, in.Direction, in.Depth, limit, in.IncludeDispatch)
-	if err != nil {
+	var out impactReport
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		var err error
+		out, err = impactFor(ctx, db, s.repo, in.Symbol, in.Direction, in.Depth, limit, in.IncludeDispatch)
+		return err
+	}); err != nil {
 		return nil, impactReport{}, err
 	}
 	out.Freshness = fresh
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Nodes, &out.Truncated) })
+	_, err = fitMCPSlice(&out, &out.Nodes, &out.Truncated)
+	return nil, out, err
 }
 
 type mcpContextInput struct {
@@ -424,17 +656,39 @@ func (s *mcpServer) context(ctx context.Context, _ *mcp.CallToolRequest, in mcpC
 	if err != nil {
 		return nil, codeContext{}, err
 	}
-	fresh := s.prepare(ctx)
-	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
-	defer cancel()
-	out, err := codeContextFor(ctx, s.db, s.repo, in.Path, in.Query, limit, in.Semantic)
+	if len(in.Path) > 4096 || len(in.Query) > 4096 {
+		return nil, codeContext{}, fmt.Errorf("context path or query exceeds 4096 bytes")
+	}
+	path, err := repositoryPath(in.Path)
 	if err != nil {
 		return nil, codeContext{}, err
 	}
+	fresh := s.prepare(ctx)
+	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
+	defer cancel()
+	h, err := s.acquireReadDB(ctx)
+	if err == nil {
+		defer s.releaseReadDB(h)
+	}
+	var out codeContext
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		out = codeContext{Analysis: graph.Capabilities(), Protocol: 1, Status: "missing_index", Repo: s.repo, Symbols: []codeSymbol{}, Relations: []codeRelation{}}
+	case err != nil:
+		return nil, codeContext{}, err
+	default:
+		out, err = codeContextFromDB(ctx, h.db, s.repo, path, in.Query, limit, in.Semantic)
+		if err != nil {
+			return nil, codeContext{}, err
+		}
+	}
 	out.Freshness = fresh
-	return nil, out, fitMCP(&out, func() bool {
-		return dropLast(&out.Relations, &out.Truncated) || dropLast(&out.Symbols, &out.Truncated)
-	})
+	ok, err := fitMCPSlice(&out, &out.Relations, &out.Truncated)
+	if err != nil || ok {
+		return nil, out, err
+	}
+	_, err = fitMCPSlice(&out, &out.Symbols, &out.Truncated)
+	return nil, out, err
 }
 
 type mcpCochangeInput struct {
@@ -469,16 +723,6 @@ func (s *mcpServer) cochange(ctx context.Context, _ *mcp.CallToolRequest, in mcp
 	if len(out.Pairs) > limit {
 		out.Pairs, out.Truncated = out.Pairs[:limit], true
 	}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Pairs, &out.Truncated) })
-}
-
-// dropLast removes the last element of a non-empty list and marks the
-// result truncated.
-func dropLast[T any](list *[]T, truncated *bool) bool {
-	if len(*list) == 0 {
-		return false
-	}
-	*list = (*list)[:len(*list)-1]
-	*truncated = true
-	return true
+	_, err = fitMCPSlice(&out, &out.Pairs, &out.Truncated)
+	return nil, out, err
 }

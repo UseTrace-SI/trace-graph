@@ -19,7 +19,7 @@ file. The decoder is pure Go and needs no extra dependency.
 ## What is imported
 
 - **Symbols.** Every definition occurrence of a non-local symbol becomes a
-  symbol, with kind `function`, `method`, `type`, `var`, `module` or
+  symbol, with kind `func`, `method`, `type`, `var`, `module` or
   `symbol`. Its signature is the SCIP symbol string and its line is the
   definition's line.
 - **References.** Every other occurrence of an imported symbol becomes a
@@ -54,13 +54,13 @@ Afterwards `query`, `def`, `neighbors`, `impact`, `context`, `inspect`,
 The import is a one-shot load, not part of incremental indexing, and the two
 do not mix well in one database in this version:
 
-- `import-scip` overwrites the kind, signature and scope of every symbol it
-  defines (same file, name and line). Other symbols in those files are left
-  as they were.
-- A later `analyze` or `refresh` that finds any changed file recomputes all
-  relationship targets. That resets every `scip` edge to `unresolved`, and
-  can also leave native edges into SCIP-overwritten symbols unresolved until
-  those files are analyzed again.
+- `import-scip` atomically replaces all prior symbols, relations, warnings,
+  and cache metadata for the target `--repo` inside the transaction (leaving
+  other repositories sharing the same `--db` untouched), so stale symbols do
+  not survive a re-import.
+- A later `analyze` or `refresh` that runs on the same database and `--repo`
+  will overwrite or reset `scip` edges during native resolution, because
+  `import-scip` does not populate `file_cache_v2`.
 - The Trace daemon refreshes a project's default index automatically, so
   SCIP data imported there does not last.
 

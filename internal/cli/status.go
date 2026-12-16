@@ -29,7 +29,7 @@ func indexFreshness(ctx context.Context, repo, dbFile string) (graph.Freshness, 
 	} else if err != nil {
 		return graph.Freshness{}, err
 	}
-	db, err := openReadIndex(dbFile)
+	db, err := openReadIndex(ctx, dbFile)
 	if err != nil {
 		return graph.Freshness{}, err
 	}

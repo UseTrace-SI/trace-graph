@@ -96,9 +96,10 @@ Reasons a real call is missing:
   (`trace-graph capabilities` shows `treesitter-v10`).
 - The language has lexical inventory only (no calls).
 - The call goes through an interface. Try `impact --include-dispatch`.
-- The call is made in a closure, through a function value, on `this`/`self`,
-  or from code behind another build tag or operating system.
-- The caller was added after the last `analyze`.
+- The call is made through a dynamic function value, reflection, on
+  `this`/`self`, or from code behind another build tag or operating system
+  (Go calls inside closures are attributed to the enclosing function).
+- The caller was added after the last `analyze` (check `trace-graph status`).
 
 `trace-graph health` shows the totals by resolution.
 
@@ -115,8 +116,11 @@ subdirectory.
 
 ### `inspect dead-code` lists code that is in use
 
-It lists symbols without a resolved inbound call, which includes types,
-variables, route handlers and callbacks. See
+It lists functions and methods with no resolved `call`, `dispatch`,
+`reference`, or `route` edge targeting them, split into `high` and `low`
+confidence (`--all` shows low-confidence results; `--exclude GLOB` skips
+matching files or directories). Reflection, cross-module interfaces, and
+framework hooks outside the index can still call listed functions. See
 [inspection](inspect-and-reports.md#inspect-dead-code).
 
 ## Git

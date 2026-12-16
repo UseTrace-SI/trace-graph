@@ -110,7 +110,9 @@ func TestMCPAutoRefresh(t *testing.T) {
 	noFreshnessCache(t)
 	root, db := freshRepo(t)
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	server, err := newMCPServerOptions(root, db, mcpOptions{autoRefresh: true}).Connect(context.Background(), serverTransport, nil)
+	srv := newMCPServerOptions(root, db, mcpOptions{autoRefresh: true})
+	t.Cleanup(func() { srv.Close() })
+	server, err := srv.Connect(context.Background(), serverTransport, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

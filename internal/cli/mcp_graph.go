@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"strings"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -37,26 +39,29 @@ func (s *mcpServer) deadCode(ctx context.Context, _ *mcp.CallToolRequest, in mcp
 			return nil, mcpDeadCodeOutput{}, fmt.Errorf("exclude pattern exceeds 1024 bytes")
 		}
 	}
+	if err := validateExcludePatterns(in.Exclude); err != nil {
+		return nil, mcpDeadCodeOutput{}, err
+	}
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpDeadCodeOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpDeadCodeOutput{}, err
-	}
-	report, err := deadCode(ctx, db, s.repo, in.IncludeLowConfidence, in.Exclude)
-	if err != nil {
+	var report deadCodeReport
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		report, err = deadCode(ctx, db, s.repo, in.IncludeLowConfidence, in.Exclude)
+		return err
+	}); err != nil {
 		return nil, mcpDeadCodeOutput{}, err
 	}
 	out := mcpDeadCodeOutput{Repo: s.repo, Symbols: report.Symbols, LowConfidenceOmitted: report.LowConfidenceOmitted, Freshness: fresh}
 	if len(out.Symbols) > limit {
 		out.Symbols, out.Truncated = out.Symbols[:limit], true
 	}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Symbols, &out.Truncated) })
+	_, err = fitMCPSlice(&out, &out.Symbols, &out.Truncated)
+	return nil, out, err
 }
 
 // ---------- boundaries ----------
@@ -81,22 +86,24 @@ func (s *mcpServer) boundaries(ctx context.Context, _ *mcp.CallToolRequest, in m
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpBoundariesOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpBoundariesOutput{}, err
-	}
-	report, err := boundaries(ctx, db, s.repo, limit)
-	if err != nil {
+	var report boundariesReport
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		report, err = boundaries(ctx, db, s.repo, limit)
+		return err
+	}); err != nil {
 		return nil, mcpBoundariesOutput{}, err
 	}
 	out := mcpBoundariesOutput{Repo: s.repo, Boundaries: report.Boundaries, CrossBoundaryCalls: report.CrossBoundaryCalls, Truncated: report.Truncated, Freshness: fresh}
-	return nil, out, fitMCP(&out, func() bool {
-		return dropLast(&out.CrossBoundaryCalls, &out.Truncated) || dropLast(&out.Boundaries, &out.Truncated)
-	})
+	ok, err := fitMCPSlice(&out, &out.CrossBoundaryCalls, &out.Truncated)
+	if err != nil || ok {
+		return nil, out, err
+	}
+	_, err = fitMCPSlice(&out, &out.Boundaries, &out.Truncated)
+	return nil, out, err
 }
 
 // ---------- complexity ----------
@@ -121,20 +128,20 @@ func (s *mcpServer) complexity(ctx context.Context, _ *mcp.CallToolRequest, in m
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpComplexityOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpComplexityOutput{}, err
-	}
-	report, err := complexity(ctx, db, s.repo, limit)
-	if err != nil {
+	var report complexityReport
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		report, err = complexity(ctx, db, s.repo, limit)
+		return err
+	}); err != nil {
 		return nil, mcpComplexityOutput{}, err
 	}
 	out := mcpComplexityOutput{Repo: s.repo, Metric: report.Metric, Symbols: report.Symbols, Truncated: report.Truncated, Freshness: fresh}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Symbols, &out.Truncated) })
+	_, err = fitMCPSlice(&out, &out.Symbols, &out.Truncated)
+	return nil, out, err
 }
 
 // ---------- diagram ----------
@@ -166,22 +173,61 @@ func (s *mcpServer) diagram(ctx context.Context, _ *mcp.CallToolRequest, in mcpD
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
+	var data vizData
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		var err error
+		data, err = loadVizData(ctx, db, s.repo)
+		return err
+	}); err != nil {
 		return nil, mcpDiagramOutput{}, err
 	}
-	defer db.Close()
-	data, err := loadVizData(ctx, db, s.repo)
-	if err != nil {
-		return nil, mcpDiagramOutput{}, err
-	}
-	// Leave room for the JSON envelope and escaping inside maxMCPBytes.
+	// Leave room for the JSON envelope and escaping inside maxMCPBytes, then
+	// trim trailing diagram lines if JSON escaping still exceeds the bound.
 	text, truncated, err := renderDiagram(data, in.Format, limit, maxMCPBytes/3)
 	if err != nil {
 		return nil, mcpDiagramOutput{}, err
 	}
 	out := mcpDiagramOutput{Repo: s.repo, Format: in.Format, Diagram: text, Truncated: truncated, Freshness: fresh}
-	return nil, out, fitMCP(&out, func() bool { return false })
+	return nil, out, fitMCPDiagram(&out)
+}
+
+func fitMCPDiagram(out *mcpDiagramOutput) error {
+	var header, footer string
+	var body []string
+	rawLines := strings.SplitAfter(out.Diagram, "\n")
+	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+	switch out.Format {
+	case "dot":
+		if len(rawLines) >= 3 && rawLines[len(rawLines)-1] == "}\n" {
+			header = rawLines[0] + rawLines[1]
+			body = rawLines[2 : len(rawLines)-1]
+			footer = "}\n"
+		}
+	default: // mermaid
+		if len(rawLines) >= 1 {
+			header = rawLines[0]
+			body = rawLines[1:]
+		}
+	}
+	ok, err := fitMCPCount(out, len(body), func(n int) {
+		var b strings.Builder
+		b.WriteString(header)
+		for i := 0; i < n; i++ {
+			b.WriteString(body[i])
+		}
+		b.WriteString(footer)
+		out.Diagram = b.String()
+	}, func() {
+		out.Truncated = true
+	})
+	if err != nil || ok {
+		return err
+	}
+	out.Diagram = ""
+	out.Truncated = true
+	return nil
 }
 
 // ---------- ad hoc query ----------
@@ -212,23 +258,23 @@ func (s *mcpServer) query(ctx context.Context, _ *mcp.CallToolRequest, in mcpQue
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, mcpSymbolsOutput{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, mcpSymbolsOutput{}, err
-	}
-	symbols, err := querySymbols(ctx, db, s.repo, in.Query, in.Where, limit+1)
-	if err != nil {
+	var symbols []codeSymbol
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		symbols, err = querySymbols(ctx, db, s.repo, in.Query, in.Where, limit+1)
+		return err
+	}); err != nil {
 		return nil, mcpSymbolsOutput{}, err
 	}
 	out := mcpSymbolsOutput{Repo: s.repo, Symbols: publicSymbols(symbols), Freshness: fresh}
 	if len(out.Symbols) > limit {
 		out.Symbols, out.Truncated = out.Symbols[:limit], true
 	}
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Symbols, &out.Truncated) })
+	_, err = fitMCPSlice(&out, &out.Symbols, &out.Truncated)
+	return nil, out, err
 }
 
 // ---------- repository map ----------
@@ -248,20 +294,37 @@ func (s *mcpServer) mapTool(ctx context.Context, _ *mcp.CallToolRequest, in mcpM
 	fresh := s.prepare(ctx)
 	ctx, cancel := context.WithTimeout(ctx, mcpToolTimeout)
 	defer cancel()
-	db, err := openReadIndex(s.db)
-	if err != nil {
-		return nil, repoMap{}, err
-	}
-	defer db.Close()
-	if err := requireRepoState(ctx, db, s.repo); err != nil {
-		return nil, repoMap{}, err
-	}
-	out, err := repoMapFor(ctx, db, s.repo, tokens)
-	if err != nil {
+	var out repoMap
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		if err := requireRepoState(ctx, db, s.repo); err != nil {
+			return err
+		}
+		var err error
+		out, err = repoMapFor(ctx, db, s.repo, tokens)
+		return err
+	}); err != nil {
 		return nil, repoMap{}, err
 	}
 	out.Freshness = fresh
-	// Text is the map; file entries are a convenience that can be dropped
-	// if the encoded result would exceed the byte bound.
-	return nil, out, fitMCP(&out, func() bool { return dropLast(&out.Files, &out.Truncated) })
+	// Text is the map; file entries are dropped first, and if JSON escaping
+	// of Text still exceeds maxMCPBytes, trailing map lines are trimmed too.
+	ok, err := fitMCPSlice(&out, &out.Files, &out.Truncated)
+	if err != nil || ok {
+		return nil, out, err
+	}
+	return nil, out, fitMCPMapText(&out)
+}
+
+func fitMCPMapText(out *repoMap) error {
+	rawLines := strings.SplitAfter(out.Text, "\n")
+	if len(rawLines) > 0 && rawLines[len(rawLines)-1] == "" {
+		rawLines = rawLines[:len(rawLines)-1]
+	}
+	_, err := fitMCPCount(out, len(rawLines), func(n int) {
+		out.Text = strings.Join(rawLines[:n], "")
+		out.UsedTokens = estimateTokens(out.Text)
+	}, func() {
+		out.Truncated = true
+	})
+	return err
 }

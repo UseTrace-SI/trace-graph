@@ -42,11 +42,6 @@ type inspectChangesReport struct {
 	Hunks    []inspectHunk `json:"hunks"`
 }
 
-type symbolWithEnd struct {
-	codeSymbol
-	EndLine int
-}
-
 type tracePathReport struct {
 	Protocol int          `json:"protocol"`
 	Repo     string       `json:"repo"`
@@ -106,7 +101,7 @@ func inspectChangesCmd() *cobra.Command {
 		}
 		hunks := parseGitDiff(diff)
 
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -116,14 +111,14 @@ func inspectChangesCmd() *cobra.Command {
 		}
 
 		// Load symbols with end lines.
-		rows, err := db.QueryContext(ctx, `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048),COALESCE(c.end_line,s.line) FROM symbols s LEFT JOIN symbol_content c ON c.symbol_id=s.id WHERE s.repo=? ORDER BY s.file,s.line,s.id`, repoPath)
+		rows, err := db.QueryContext(ctx, `SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(c.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content c ON c.symbol_id=s.id WHERE s.repo=? ORDER BY s.file,s.line,s.id`, repoPath)
 		if err != nil {
 			return err
 		}
-		byFile := map[string][]symbolWithEnd{}
+		byFile := map[string][]codeSymbol{}
 		for rows.Next() {
-			var s symbolWithEnd
-			if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature, &s.EndLine); err != nil {
+			var s codeSymbol
+			if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 				rows.Close()
 				return err
 			}
@@ -168,7 +163,7 @@ func inspectChangesCmd() *cobra.Command {
 							continue
 						}
 						seen[sym.ID] = true
-						iH.Symbols = append(iH.Symbols, sym.codeSymbol)
+						iH.Symbols = append(iH.Symbols, sym)
 					}
 				}
 				publicSymbols(iH.Symbols)
@@ -248,7 +243,7 @@ func runGitDiff(ctx context.Context, repo string) (string, error) {
 	}
 	hasHEAD := graph.LocalGitCommand(ctx, repo, "rev-parse", "--verify", "-q", "HEAD").Run() == nil
 	if hasHEAD {
-		return runDiff("diff", "HEAD", "-U0", "--no-color", "--no-ext-diff")
+		return runDiff("diff", "HEAD", "-U0", "--no-color", "--no-ext-diff", "--no-textconv")
 	}
 	// Unborn HEAD (no commits yet): diff the working tree against the empty
 	// tree so both staged and unstaged changes (including intent-to-add files)
@@ -257,11 +252,11 @@ func runGitDiff(ctx context.Context, repo string) (string, error) {
 	emptyCmd.Stdin = strings.NewReader("")
 	if out, err := emptyCmd.Output(); err == nil {
 		if emptyTree := strings.TrimSpace(string(out)); emptyTree != "" {
-			return runDiff("diff", emptyTree, "-U0", "--no-color", "--no-ext-diff")
+			return runDiff("diff", emptyTree, "-U0", "--no-color", "--no-ext-diff", "--no-textconv")
 		}
 	}
-	cached, cachedErr := runDiff("diff", "--cached", "-U0", "--no-color", "--no-ext-diff")
-	unstaged, unstagedErr := runDiff("diff", "-U0", "--no-color", "--no-ext-diff")
+	cached, cachedErr := runDiff("diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv")
+	unstaged, unstagedErr := runDiff("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv")
 	if cachedErr != nil && unstagedErr != nil {
 		return "", cachedErr
 	}
@@ -271,12 +266,46 @@ func runGitDiff(ctx context.Context, repo string) (string, error) {
 	return cached + unstaged, nil
 }
 
+var diffHunkRe = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
 func parseGitDiff(diff string) []diffHunk {
 	var hunks []diffHunk
 	var oldFile, newFile string
-	hunkRe := regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
-	for _, line := range strings.Split(diff, "\n") {
-		if strings.HasPrefix(line, "--- ") {
+	oldRem, newRem := 0, 0
+	for _, rawLine := range strings.Split(diff, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if oldRem > 0 || newRem > 0 {
+			switch {
+			case strings.HasPrefix(line, "-"):
+				if oldRem > 0 {
+					oldRem--
+				}
+				continue
+			case strings.HasPrefix(line, "+"):
+				if newRem > 0 {
+					newRem--
+				}
+				continue
+			case strings.HasPrefix(line, " "):
+				if oldRem > 0 {
+					oldRem--
+				}
+				if newRem > 0 {
+					newRem--
+				}
+				continue
+			case strings.HasPrefix(line, `\`):
+				continue
+			default:
+				// Reset on unexpected/truncated hunk body so subsequent file
+				// headers still parse cleanly.
+				oldRem, newRem = 0, 0
+			}
+		}
+		if strings.HasPrefix(line, "diff --git ") {
+			oldFile, newFile = "", ""
+			oldRem, newRem = 0, 0
+		} else if strings.HasPrefix(line, "--- ") {
 			p := strings.TrimPrefix(line, "--- ")
 			if i := strings.IndexByte(p, '\t'); i >= 0 {
 				p = p[:i]
@@ -298,7 +327,7 @@ func parseGitDiff(diff string) []diffHunk {
 			} else {
 				newFile = strings.TrimPrefix(p, "b/")
 			}
-		} else if m := hunkRe.FindStringSubmatch(line); m != nil {
+		} else if m := diffHunkRe.FindStringSubmatch(line); m != nil {
 			oldStart := atoiSafe(m[1])
 			oldCount := 1
 			if m[2] != "" {
@@ -309,6 +338,7 @@ func parseGitDiff(diff string) []diffHunk {
 			if m[4] != "" {
 				newCount = atoiSafe(m[4])
 			}
+			oldRem, newRem = oldCount, newCount
 			hunks = append(hunks, diffHunk{
 				OldFile: oldFile, NewFile: newFile,
 				OldStart: oldStart, OldLines: oldCount,
@@ -352,7 +382,7 @@ func inspectTracePathCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "trace-path <caller> <callee>", Short: "Shortest path between two symbols through the call graph", Args: cobra.ExactArgs(2), RunE: func(cmd *cobra.Command, args []string) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -371,14 +401,14 @@ func inspectTracePathCmd() *cobra.Command {
 		}
 
 		// Load symbols.
-		symRows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=?", repoPath)
+		symRows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=?", repoPath)
 		if err != nil {
 			return err
 		}
 		symbols := map[string]codeSymbol{}
 		for symRows.Next() {
 			var s codeSymbol
-			if err := symRows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+			if err := symRows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 				symRows.Close()
 				return err
 			}
@@ -427,6 +457,9 @@ func inspectTracePathCmd() *cobra.Command {
 		queue := []string{start.ID}
 		found := start.ID == end.ID
 		for len(queue) > 0 && !found {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			cur := queue[0]
 			queue = queue[1:]
 			for _, nxt := range adj[cur] {
@@ -448,16 +481,17 @@ func inspectTracePathCmd() *cobra.Command {
 			}
 		}
 
-		// Reconstruct.
-		pathIDs := []string{}
-		cur := end.ID
-		for cur != "" {
-			pathIDs = append([]string{cur}, pathIDs...)
-			cur = parent[cur]
-			if cur == "" && pathIDs[0] != start.ID {
-				// safety
+		// Reconstruct from end to start, then reverse in O(L).
+		var pathIDs []string
+		for cur := end.ID; cur != ""; {
+			pathIDs = append(pathIDs, cur)
+			if cur == start.ID {
 				break
 			}
+			cur = parent[cur]
+		}
+		for i, j := 0, len(pathIDs)-1; i < j; i, j = i+1, j-1 {
+			pathIDs[i], pathIDs[j] = pathIDs[j], pathIDs[i]
 		}
 		if len(pathIDs) == 0 || pathIDs[0] != start.ID {
 			// fallback single
@@ -496,14 +530,14 @@ func inspectTracePathCmd() *cobra.Command {
 
 func resolveSymbol(ctx context.Context, db *sql.DB, repo, selector string) (codeSymbol, error) {
 	scoped := graph.ScopedID(repo, selector)
-	rows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE (name=? OR id IN (?,?)) AND repo=? ORDER BY file,line,id LIMIT 2", selector, selector, scoped, repo)
+	rows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE (s.name=? OR s.id IN (?,?)) AND s.repo=? ORDER BY s.file,s.line,s.id LIMIT 2", selector, selector, scoped, repo)
 	if err != nil {
 		return codeSymbol{}, err
 	}
 	var roots []codeSymbol
 	for rows.Next() {
 		var s codeSymbol
-		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 			rows.Close()
 			return codeSymbol{}, err
 		}
@@ -556,9 +590,12 @@ are listed unless --all is given.
 
 --exclude skips results whose file matches a glob (path.Match syntax) or a
 directory prefix; repeat it for several patterns.`, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		if err := validateExcludePatterns(exclude); err != nil {
+			return err
+		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -594,6 +631,21 @@ directory prefix; repeat it for several patterns.`, Args: cobra.NoArgs, RunE: fu
 	return cmd
 }
 
+// validateExcludePatterns checks that every non-empty pattern is a valid
+// path.Match glob so malformed patterns fail clearly instead of being ignored.
+func validateExcludePatterns(patterns []string) error {
+	for _, pattern := range patterns {
+		pattern = strings.TrimSpace(pattern)
+		if pattern == "" {
+			continue
+		}
+		if _, err := path.Match(pattern, ""); err != nil {
+			return fmt.Errorf("invalid exclude pattern %q: %w", pattern, err)
+		}
+	}
+	return nil
+}
+
 // excludedPath reports whether a repository-relative file matches one of the
 // exclusion patterns. A pattern is a path.Match glob, a plain path, or a
 // directory prefix when it ends in "/" (or matches a leading directory).
@@ -616,6 +668,9 @@ func excludedPath(file string, patterns []string) bool {
 
 func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []string) (deadCodeReport, error) {
 	report := deadCodeReport{Protocol: 1, Repo: repo, Symbols: []deadSymbol{}}
+	if err := validateExcludePatterns(exclude); err != nil {
+		return report, err
+	}
 	incoming := map[string]bool{}
 	rows, err := db.QueryContext(ctx, `SELECT t.to_id FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND r.kind IN ('call','dispatch','reference','route') AND t.to_id IS NOT NULL`, repo)
 	if err != nil {
@@ -643,7 +698,7 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 		return report, err
 	}
 
-	symRows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048),COALESCE(scope.namespace,''),COALESCE(receiver.receiver,'') FROM symbols s LEFT JOIN symbol_scopes scope ON scope.symbol_id=s.id LEFT JOIN symbol_receivers receiver ON receiver.symbol_id=s.id WHERE s.repo=? AND s.kind IN ('func','method') ORDER BY s.file,s.line,s.id", repo)
+	symRows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048),COALESCE(scope.namespace,''),COALESCE(receiver.receiver,'') FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id LEFT JOIN symbol_scopes scope ON scope.symbol_id=s.id LEFT JOIN symbol_receivers receiver ON receiver.symbol_id=s.id WHERE s.repo=? AND s.kind IN ('func','method') ORDER BY s.file,s.line,s.id", repo)
 	if err != nil {
 		return report, err
 	}
@@ -658,7 +713,7 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 	for symRows.Next() {
 		var c candidate
 		var receiver string
-		if err := symRows.Scan(&c.ID, &c.File, &c.Name, &c.Kind, &c.Line, &c.Signature, &c.namespace, &receiver); err != nil {
+		if err := symRows.Scan(&c.ID, &c.File, &c.Name, &c.Kind, &c.Line, &c.EndLine, &c.Signature, &c.namespace, &receiver); err != nil {
 			symRows.Close()
 			return report, err
 		}
@@ -747,7 +802,7 @@ func inspectBoundariesCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "boundaries", Short: "List module/package boundaries and cross-boundary calls", RunE: func(cmd *cobra.Command, _ []string) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -863,13 +918,23 @@ func boundaries(ctx context.Context, db *sql.DB, repo string, limit int) (bounda
 	}
 	relRows.Close()
 	sort.Slice(report.CrossBoundaryCalls, func(i, j int) bool {
-		if report.CrossBoundaryCalls[i].FromBoundary != report.CrossBoundaryCalls[j].FromBoundary {
-			return report.CrossBoundaryCalls[i].FromBoundary < report.CrossBoundaryCalls[j].FromBoundary
+		a, b := report.CrossBoundaryCalls[i], report.CrossBoundaryCalls[j]
+		if a.FromBoundary != b.FromBoundary {
+			return a.FromBoundary < b.FromBoundary
 		}
-		if report.CrossBoundaryCalls[i].ToBoundary != report.CrossBoundaryCalls[j].ToBoundary {
-			return report.CrossBoundaryCalls[i].ToBoundary < report.CrossBoundaryCalls[j].ToBoundary
+		if a.ToBoundary != b.ToBoundary {
+			return a.ToBoundary < b.ToBoundary
 		}
-		return report.CrossBoundaryCalls[i].From < report.CrossBoundaryCalls[j].From
+		if a.From != b.From {
+			return a.From < b.From
+		}
+		if a.To != b.To {
+			return a.To < b.To
+		}
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		return a.Line < b.Line
 	})
 	if limit > 0 {
 		if len(report.Boundaries) > limit {
@@ -919,7 +984,7 @@ the score is a lower bound and a ranking signal, not a verdict.`, Args: cobra.No
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 10*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -988,13 +1053,13 @@ func complexity(ctx context.Context, db *sql.DB, repo string, limit int) (comple
 	}
 	rows.Close()
 
-	symRows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=? AND kind IN ('func','method')", repo)
+	symRows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=? AND s.kind IN ('func','method')", repo)
 	if err != nil {
 		return report, err
 	}
 	for symRows.Next() {
 		var s complexityEntry
-		if err := symRows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+		if err := symRows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 			symRows.Close()
 			return report, err
 		}

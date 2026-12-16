@@ -245,7 +245,7 @@ func symbolsCmd() *cobra.Command {
 		if limit < 0 {
 			return fmt.Errorf("limit must not be negative")
 		}
-		db, err := readIndex()
+		db, err := readIndex(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -253,7 +253,7 @@ func symbolsCmd() *cobra.Command {
 		if err := requireRepoState(cmd.Context(), db, repoPath); err != nil {
 			return err
 		}
-		rows, err := db.QueryContext(cmd.Context(), "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=? ORDER BY file,line,id LIMIT ?", repoPath, sqlLimit(probeLimit(limit)))
+		rows, err := db.QueryContext(cmd.Context(), "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=? ORDER BY s.file,s.line,s.id LIMIT ?", repoPath, sqlLimit(probeLimit(limit)))
 		if err != nil {
 			return err
 		}
@@ -261,7 +261,7 @@ func symbolsCmd() *cobra.Command {
 		symbols := []codeSymbol{}
 		for rows.Next() {
 			var s codeSymbol
-			if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+			if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 				return err
 			}
 			symbols = append(symbols, s)
@@ -306,11 +306,6 @@ defaults to 100 and is capped at 1000.`, Args: cobra.ArbitraryArgs, RunE: func(c
 				return fmt.Errorf("limit must be 1-1000 with --where")
 			}
 		}
-		db, err := readIndex()
-		if err != nil {
-			return err
-		}
-		defer db.Close()
 		ctx := cmd.Context()
 		if len(where) > 0 {
 			// The ad hoc surface has a fixed two-second budget, like the
@@ -319,6 +314,11 @@ defaults to 100 and is capped at 1000.`, Args: cobra.ArbitraryArgs, RunE: func(c
 			ctx, cancel = context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
 		}
+		db, err := readIndex(ctx)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
 		if err := requireRepoState(ctx, db, repoPath); err != nil {
 			return err
 		}
@@ -353,7 +353,7 @@ type neighborsReport struct {
 func neighborsCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "neighbors <symbol-or-id>", Short: "Show a symbol's definitions and direct callers", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		db, err := readIndex()
+		db, err := readIndex(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -385,7 +385,7 @@ func neighborsCmd() *cobra.Command {
 func defCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "def <name>", Short: "Show definitions and signatures for a symbol name", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-		db, err := readIndex()
+		db, err := readIndex(cmd.Context())
 		if err != nil {
 			return err
 		}
@@ -418,7 +418,7 @@ func capabilitiesCmd() *cobra.Command {
 			"version":           buildVersion(),
 			"analyzer":          caps.Analyzer,
 			"analyzers":         []string{caps.Analyzer},
-			"analyzer_versions": []string{"inventory-v17", "treesitter-v10"},
+			"analyzer_versions": []string{"inventory-v18", "treesitter-v10"},
 			"languages":         caps.Languages,
 			"relationships":     caps.Relationships,
 			"limitations":       caps.Limitations,

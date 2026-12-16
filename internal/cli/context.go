@@ -5,14 +5,12 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/UseTrace-SI/trace-graph/internal/graph"
-	"github.com/UseTrace-SI/trace-graph/internal/store"
 	"github.com/spf13/cobra"
 )
 
@@ -56,6 +54,7 @@ type codeSymbol struct {
 	Name      string `json:"name"`
 	Kind      string `json:"kind"`
 	Line      int    `json:"line"`
+	EndLine   int    `json:"end_line,omitempty"`
 	Signature string `json:"signature"`
 }
 
@@ -70,14 +69,24 @@ type codeRelation struct {
 	Line       int    `json:"line"`
 }
 
+func hasVolumePrefix(raw string) bool {
+	if filepath.VolumeName(raw) != "" {
+		return true
+	}
+	return len(raw) >= 2 && ((raw[0] >= 'a' && raw[0] <= 'z') || (raw[0] >= 'A' && raw[0] <= 'Z')) && raw[1] == ':'
+}
+
 // repositoryPath cleans an optional repository-relative path and refuses
-// absolute paths and paths leaving the repository.
-func repositoryPath(path string) (string, error) {
-	if path == "" {
+// absolute paths, drive-qualified paths and paths leaving the repository.
+func repositoryPath(raw string) (string, error) {
+	if raw == "" {
 		return "", nil
 	}
-	path = filepath.ToSlash(filepath.Clean(path))
-	if filepath.IsAbs(path) || path == ".." || strings.HasPrefix(path, "../") {
+	if hasVolumePrefix(raw) {
+		return "", fmt.Errorf("path must be relative to the repository")
+	}
+	path := filepath.ToSlash(filepath.Clean(raw))
+	if filepath.IsAbs(path) || strings.HasPrefix(path, "/") || path == ".." || strings.HasPrefix(path, "../") {
 		return "", fmt.Errorf("path must be relative to the repository")
 	}
 	return path, nil
@@ -89,29 +98,25 @@ func codeContextFor(ctx context.Context, dbFile, repo, path, query string, limit
 	if len(path) > 4096 || len(query) > 4096 {
 		return codeContext{}, fmt.Errorf("context path or query exceeds 4096 bytes")
 	}
-	out := codeContext{Analysis: graph.Capabilities(), Protocol: 1, Status: "missing_index", Repo: repo, Symbols: []codeSymbol{}, Relations: []codeRelation{}}
 	path, err := repositoryPath(path)
 	if err != nil {
 		return codeContext{}, err
 	}
 	if _, err := os.Stat(dbFile); os.IsNotExist(err) {
-		return out, nil
+		return codeContext{Analysis: graph.Capabilities(), Protocol: 1, Status: "missing_index", Repo: repo, Symbols: []codeSymbol{}, Relations: []codeRelation{}}, nil
 	} else if err != nil {
 		return codeContext{}, err
 	}
-	dsn, err := store.SQLiteURI(dbFile, url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(2000)"}})
-	if err != nil {
-		return codeContext{}, err
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openReadIndex(ctx, dbFile)
 	if err != nil {
 		return codeContext{}, err
 	}
 	defer db.Close()
-	db.SetMaxOpenConns(1)
-	if err := store.CheckSchemaVersion(ctx, db); err != nil {
-		return codeContext{}, err
-	}
+	return codeContextFromDB(ctx, db, repo, path, query, limit, semantic)
+}
+
+func codeContextFromDB(ctx context.Context, db *sql.DB, repo, path, query string, limit int, semantic bool) (codeContext, error) {
+	out := codeContext{Analysis: graph.Capabilities(), Protocol: 1, Status: "missing_index", Repo: repo, Symbols: []codeSymbol{}, Relations: []codeRelation{}}
 	var exists int
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='repo_state'").Scan(&exists); err != nil {
 		return codeContext{}, err
@@ -147,7 +152,7 @@ func codeContextFor(ctx context.Context, dbFile, repo, path, query string, limit
 			out.Symbols = append(out.Symbols, symbols...)
 		}
 	} else {
-		q := `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM symbols s WHERE s.repo=?`
+		q := `SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=?`
 		args := []any{repo}
 		if path != "" {
 			q += ` AND s.file=?`
@@ -161,7 +166,7 @@ func codeContextFor(ctx context.Context, dbFile, repo, path, query string, limit
 		}
 		for rows.Next() {
 			var item codeSymbol
-			if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.Signature); err != nil {
+			if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.EndLine, &item.Signature); err != nil {
 				rows.Close()
 				return codeContext{}, err
 			}

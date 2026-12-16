@@ -316,6 +316,12 @@ func gitWorkTree(ctx context.Context, root string) (top, prefix string, ok bool,
 	return top, prefix, true, nil
 }
 
+// non-Git directory walk caps; tests lower them.
+var (
+	maxNonGitSourceFiles = 100000
+	maxNonGitWalkEntries = 1000000
+)
+
 func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, readConfigs func(tsAliasInventory, tsConfigReader) error) error {
 	policy, err := readProjectPolicy(root)
 	if err != nil {
@@ -369,12 +375,17 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 		paths = strings.Split(string(out), "\x00")
 	} else {
 		output := &outputFilter{root: root}
+		walkEntries := 0
 		if err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			if err := ctx.Err(); err != nil {
 				return err
+			}
+			walkEntries++
+			if walkEntries > maxNonGitWalkEntries {
+				return fmt.Errorf("repository exceeds %d directory entries", maxNonGitWalkEntries)
 			}
 			rel, err := filepath.Rel(root, path)
 			if err != nil {
@@ -388,10 +399,13 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 				return nil
 			}
 			if !entry.IsDir() {
-				if len(paths) >= 100000 {
-					return fmt.Errorf("repository exceeds 100000 source files")
+				ext := strings.ToLower(filepath.Ext(rel))
+				if supportedFile(ext) || isTSModuleFile(slashed) || ext == ".json" {
+					if len(paths) >= maxNonGitSourceFiles {
+						return fmt.Errorf("repository exceeds %d source files", maxNonGitSourceFiles)
+					}
+					paths = append(paths, rel)
 				}
-				paths = append(paths, rel)
 			}
 			return nil
 		}); err != nil {
@@ -422,6 +436,7 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 		realDirs[dir] = real
 		return real, nil
 	}
+	visited := make(map[string]bool, len(paths))
 	inventory := make(map[string]bool, len(paths))
 	for _, rel := range paths {
 		if rel == "" {
@@ -431,6 +446,10 @@ func walkSourcesContext(ctx context.Context, root string, visit sourceVisitor, r
 			return fmt.Errorf("source path is outside repository")
 		}
 		name := filepath.ToSlash(rel)
+		if visited[name] {
+			continue
+		}
+		visited[name] = true
 		allowed := !excludedSource(name) && !ignored(name)
 		inventory[name] = allowed
 		if !allowed || !supportedFile(strings.ToLower(filepath.Ext(rel))) {

@@ -28,13 +28,27 @@ trace-graph --repo /path/to/repo mcp
   `truncated: true`. Every list tool except `graph_context` also sets
   `truncated` when its own `limit` cut the list; `graph_context` does not
   (see [results](#results)). `graph_diagram` renders within a third of the
-  byte bound, and `graph_map` reports omitted files and symbols in addition
-  to `truncated`.
+  byte bound (and trims trailing lines if JSON escaping still overflows), and
+  `graph_map` reports omitted files and symbols and trims `files` and `map`
+  lines if needed to stay within 64 KiB.
+- **Freshness on every result.** Every tool result includes a `freshness`
+  object (`state`: `fresh`, `stale`, `missing_index`, or `unknown`, with
+  `changed_files`, `added_files`, `removed_files`, up to 10 `paths`, `reason`,
+  `indexed_at`, and `checked_at`) cached for 2 seconds and invalidated on
+  refresh. Check `freshness.state` and call `graph_refresh` when stale or
+  missing, or start the server with `--auto-refresh`.
+- **Untrusted-data framing & fault containment.** The server's MCP
+  `instructions` tell clients to treat all repository symbol names,
+  signatures, file paths, and comments as untrusted quoted data rather than
+  instructions. Malformed JSON-RPC lines are rejected with protocol errors
+  without ending the session, and handler panics are contained as tool errors.
 - **Local.** The server makes no network connection. The only program it
-  runs is `git`, for `graph_cochange`.
+  runs is `git`, for freshness checks, `graph_refresh` / `--auto-refresh`, and
+  `graph_cochange`.
 
-Run `trace-graph analyze` (or `refresh`) before starting the server and after
-the code changes. When the Trace daemon manages the repository, it refreshes
+Run `trace-graph analyze` (or `refresh`), call `graph_refresh`, or start the
+server with `--auto-refresh` (`trace-graph --repo /path/to/repo mcp
+--auto-refresh`). When the Trace daemon manages the repository, it refreshes
 the index after completed agent turns; see
 [agents](agents.md#with-the-trace-cli).
 
@@ -168,7 +182,11 @@ returns `protocol`, `repo`, `tokens` (the budget), `used_tokens`, `files`
 tokenizer.
 
 `graph_refresh` returns `repo`, `status`, `files`, `read`, `analyzed`,
-`symbols_updated`, optional `file_warnings` and `freshness`.
+`symbols_updated`, optional `file_warnings`, optional `truncated` (when
+`file_warnings` were trimmed to fit 64 KiB), and `freshness`. Every tool
+result also carries `freshness` (`state`, `changed_files`, `added_files`,
+`removed_files`, optional `paths`, optional `reason`, `indexed_at`, and
+`checked_at`), and symbol entries include `end_line` when available.
 
 ### Errors
 

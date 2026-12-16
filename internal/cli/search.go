@@ -30,7 +30,7 @@ func searchSymbols(ctx context.Context, db *sql.DB, repo, text, path string, lim
 	if err != nil || !ok {
 		return nil, ok, err
 	}
-	q := `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM symbols s JOIN symbol_fts ON symbol_fts.rowid=s.rowid WHERE symbol_fts MATCH ? AND s.repo=?`
+	q := `SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s JOIN symbol_fts ON symbol_fts.rowid=s.rowid LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE symbol_fts MATCH ? AND s.repo=?`
 	args := []any{search.Match, repo}
 	if path != "" {
 		q += ` AND s.file=?`
@@ -49,7 +49,7 @@ func searchSymbols(ctx context.Context, db *sql.DB, repo, text, path string, lim
 	symbols = []codeSymbol{}
 	for rows.Next() {
 		var item codeSymbol
-		if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.Signature); err != nil {
+		if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.EndLine, &item.Signature); err != nil {
 			return nil, true, err
 		}
 		symbols = append(symbols, item)
@@ -89,7 +89,7 @@ func semanticSymbols(ctx context.Context, db *sql.DB, repo, query, path string, 
 			match = append(match, "instr(lower(s.file),lower(?))>0")
 			args = append(args, word)
 		}
-		q := `SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM symbols s WHERE s.repo=? AND (` + strings.Join(match, " OR ") + `)`
+		q := `SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=? AND (` + strings.Join(match, " OR ") + `)`
 		if path != "" {
 			q += ` AND s.file=?`
 			args = append(args, path)
@@ -105,7 +105,7 @@ func semanticSymbols(ctx context.Context, db *sql.DB, repo, query, path string, 
 		}
 		for rows.Next() {
 			var item codeSymbol
-			if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.Signature); err != nil {
+			if err := rows.Scan(&item.ID, &item.File, &item.Name, &item.Kind, &item.Line, &item.EndLine, &item.Signature); err != nil {
 				rows.Close()
 				return nil, err
 			}

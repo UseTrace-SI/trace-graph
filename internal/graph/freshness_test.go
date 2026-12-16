@@ -135,3 +135,36 @@ func TestFreshnessDetectsGoDirectoryChanges(t *testing.T) {
 		t.Fatalf("removed ignored Go file did not trigger stale: %+v", f)
 	}
 }
+
+func TestFreshnessMarksIncompleteGoTypePassStale(t *testing.T) {
+	r := newIncrementalRepo(t, map[string]string{
+		"go.mod":  "module m\n",
+		"main.go": "package main\nfunc A() {}\n",
+	})
+	r.analyze()
+	f, err := CheckFreshness(context.Background(), r.root, r.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.State != FreshnessFresh {
+		t.Fatalf("initial freshness: %+v", f)
+	}
+	if _, err := r.db.Exec("UPDATE repo_resolution SET complete=0 WHERE repo=?", r.root); err != nil {
+		t.Fatal(err)
+	}
+	f, err = CheckFreshness(context.Background(), r.root, r.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.State != FreshnessStale || !strings.Contains(f.Reason, "Go type checking was partial") {
+		t.Fatalf("incomplete Go type pass should be stale with reason, got %+v", f)
+	}
+	r.analyze()
+	f, err = CheckFreshness(context.Background(), r.root, r.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.State != FreshnessFresh {
+		t.Fatalf("expected fresh after re-analyze, got %+v", f)
+	}
+}

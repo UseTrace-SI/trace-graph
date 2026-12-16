@@ -25,12 +25,19 @@ trace-graph agent-guide --format agents --write AGENTS.md
 modifying a symbol, check `impact` before changing a signature, treat
 unresolved symbols as unknown, and refresh after edits.
 
-`--write FILE` **replaces** FILE. To add the guide to instructions you
-already have, append instead:
+`--write FILE` keeps the guidance inside a managed block delimited by
+`<!-- trace-graph:begin -->` and `<!-- trace-graph:end -->`:
 
-```sh
-trace-graph agent-guide --format claude >> CLAUDE.md
-```
+- If FILE already has the block, only that block is replaced in place.
+- If FILE exists without the block, the block is appended and your existing
+  text is untouched (CRLF line endings and permissions are preserved; symlinks
+  such as `CLAUDE.md -> AGENTS.md` update their target in place).
+- If FILE does not exist, it (and any missing parent directories) is created.
+- Re-running with the same options is a no-op (`up to date`).
+
+Use `--dry-run` with `--write` to preview the unified diff without writing, or
+`--force-overwrite` to replace the entire file with only the managed block
+(for example, to recover from hand-damaged markers).
 
 The command needs no repository and no index; the text is fixed. An unknown
 format fails with
@@ -50,15 +57,19 @@ they mention its `<private>` tags and `poison_warnings`. If you run
 
 Whatever instructions you give, these follow from how the index works:
 
-- **Refresh first.** Lookups answer from the last committed index and never
-  refresh it. After edits that add, move or remove declarations, run
-  `trace-graph refresh`. `graph_context` and `impact` report `indexed_at`.
+- **Check freshness and refresh.** Lookup commands answer from the last
+  committed index without refreshing it. Run `trace-graph status` or check the
+  `freshness` field returned by every MCP tool, then run `trace-graph refresh`
+  or call `graph_refresh` when stale or missing (or start the MCP server with
+  `--auto-refresh`).
 - **Use IDs for ambiguous names.** `graph_search` returns an `id` for each
   symbol; pass it to `graph_neighbors` and `graph_impact` when a name is not
   unique.
 - **No callers is not proof.** An empty caller list means no *resolved* call.
-  Calls through interfaces, function values, reflection, closures or
-  dependency code may exist. `health` shows how many call sites are
+  Calls through interfaces, dynamic function values, reflection, non-Go
+  callbacks, or dependency code may exist (Go calls inside closures are
+  attributed to the enclosing function, and calls in package-level variable
+  initializers belong to the variable). `health` shows how many call sites are
   unresolved.
 - **Check `truncated`, and know where it is missing.** `query --json`,
   `symbols --json`, `impact --json`, `snapshot`, `map --json` and the MCP

@@ -133,7 +133,7 @@ func querySymbols(ctx context.Context, db *sql.DB, repo, text string, wheres []s
 		// Punctuation-only words used to match nothing; keep that.
 		return []codeSymbol{}, nil
 	}
-	q := "SELECT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048) FROM symbols s"
+	q := "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s"
 	var args, orderArgs []any
 	order := "s.file,s.line,s.id"
 	if len(words) > 0 {
@@ -148,11 +148,11 @@ func querySymbols(ctx context.Context, db *sql.DB, repo, text string, wheres []s
 		if !ok {
 			return []codeSymbol{}, nil
 		}
-		q += " JOIN symbol_fts ON symbol_fts.rowid=s.rowid WHERE symbol_fts MATCH ? AND s.repo=?"
+		q += " JOIN symbol_fts ON symbol_fts.rowid=s.rowid LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE symbol_fts MATCH ? AND s.repo=?"
 		args = append(args, search.Match, repo)
 		order, orderArgs = search.OrderBy, search.OrderArgs
 	} else {
-		q += " WHERE s.repo=?"
+		q += " LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=?"
 		args = append(args, repo)
 	}
 	whereText, whereArgs := whereSQL(clauses)
@@ -169,7 +169,7 @@ func querySymbols(ctx context.Context, db *sql.DB, repo, text string, wheres []s
 	symbols := []codeSymbol{}
 	for rows.Next() {
 		var s codeSymbol
-		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 			return nil, err
 		}
 		symbols = append(symbols, s)

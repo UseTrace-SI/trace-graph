@@ -1,6 +1,8 @@
 package graph
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -354,16 +356,16 @@ func TestSubdirectoryRepoHonorsGitignoreAndRootTraceignore(t *testing.T) {
 		t.Fatalf("git init: %s %v", out, err)
 	}
 	files := map[string]string{
-		".gitignore":               "*.gen.go\nignored_dir/\n",
-		".traceignore":             "sub/secret_root.go\n*.hidden.go\n",
-		"other.go":                 "package top\nfunc OutsideSub() {}\n",
-		"sub/.traceignore":         "secret_sub.go\n",
-		"sub/keep.go":              "package sub\nfunc Keep() {}\n",
-		"sub/skip.gen.go":          "package sub\nfunc Generated() {}\n",
-		"sub/ignored_dir/skip.go":  "package skip\nfunc IgnoredDir() {}\n",
-		"sub/secret_root.go":       "package sub\nfunc SecretRoot() {}\n",
-		"sub/nested/a.hidden.go":   "package nested\nfunc HiddenByRoot() {}\n",
-		"sub/secret_sub.go":        "package sub\nfunc SecretSub() {}\n",
+		".gitignore":              "*.gen.go\nignored_dir/\n",
+		".traceignore":            "sub/secret_root.go\n*.hidden.go\n",
+		"other.go":                "package top\nfunc OutsideSub() {}\n",
+		"sub/.traceignore":        "secret_sub.go\n",
+		"sub/keep.go":             "package sub\nfunc Keep() {}\n",
+		"sub/skip.gen.go":         "package sub\nfunc Generated() {}\n",
+		"sub/ignored_dir/skip.go": "package skip\nfunc IgnoredDir() {}\n",
+		"sub/secret_root.go":      "package sub\nfunc SecretRoot() {}\n",
+		"sub/nested/a.hidden.go":  "package nested\nfunc HiddenByRoot() {}\n",
+		"sub/secret_sub.go":       "package sub\nfunc SecretSub() {}\n",
 	}
 	for rel, content := range files {
 		p := filepath.Join(top, rel)
@@ -418,5 +420,146 @@ func TestTraceignoreSlashNormalization(t *testing.T) {
 	}
 	if ignored(filepath.Join("pkg", "keep.go")) {
 		t.Error("unexpectedly excluded pkg/keep.go")
+	}
+}
+
+func TestGitMergeConflictDeduplicatesPathsInAnalyzeAndFreshness(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) (string, error) {
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.invalid",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.invalid",
+		)
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+	mustGit := func(args ...string) {
+		t.Helper()
+		if out, err := git(args...); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	mustGit("init", "-q")
+	mustGit("checkout", "-q", "-b", "main")
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/conflict\n\ngo 1.26\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc Helper() {}\nfunc Entry() { Helper() }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "go.mod", "main.go")
+	mustGit("commit", "-qm", "base")
+
+	mustGit("checkout", "-q", "-b", "branch")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc Helper() { _ = 1 }\nfunc Entry() { Helper() }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "main.go")
+	mustGit("commit", "-qm", "branch edit")
+
+	mustGit("checkout", "-q", "main")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc Helper() { _ = 2 }\nfunc Entry() { Helper() }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "main.go")
+	mustGit("commit", "-qm", "main edit")
+
+	// Trigger a merge conflict so git ls-files emits main.go three times (stages 1, 2, 3).
+	if _, err := git("merge", "branch"); err == nil {
+		t.Fatal("expected merge conflict")
+	}
+	// Resolve working-tree file without staging yet so the index stays unmerged.
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc Helper() { _ = 3 }\nfunc Entry() { Helper() }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lsOut, err := git("ls-files", "-z", "--cached")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(lsOut, "main.go\x00") < 2 {
+		t.Fatalf("expected duplicate ls-files entries during merge conflict, got %q", lsOut)
+	}
+
+	db, err := store.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	report, err := AnalyzeRepoReport(context.Background(), root, db)
+	if err != nil {
+		t.Fatalf("AnalyzeRepoReport during merge conflict: %v", err)
+	}
+	if report.Files != 1 || len(report.Warnings) != 0 {
+		t.Fatalf("unexpected report during merge conflict: %+v", report)
+	}
+	if goTypesEnabled {
+		var typedCalls int
+		if err := db.QueryRow("SELECT count(*) FROM relation_targets t JOIN relations r ON r.id=t.relation_id WHERE r.repo=? AND t.resolution='typed'", root).Scan(&typedCalls); err != nil || typedCalls != 1 {
+			t.Fatalf("expected Go type pass to resolve Entry->Helper cleanly during merge conflict, got typedCalls=%d err=%v", typedCalls, err)
+		}
+	}
+
+	fresh, err := CheckFreshness(context.Background(), root, db)
+	if err != nil {
+		t.Fatalf("CheckFreshness during merge conflict: %v", err)
+	}
+	if fresh.State != FreshnessFresh {
+		t.Fatalf("expected fresh immediately after analyze, got %+v", fresh)
+	}
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n\nfunc Helper() { _ = 4 }\nfunc Entry() { Helper() }\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err = CheckFreshness(context.Background(), root, db)
+	if err != nil {
+		t.Fatalf("CheckFreshness after edit during merge conflict: %v", err)
+	}
+	if fresh.State != FreshnessStale || fresh.Changed != 1 || strings.Join(fresh.Paths, ",") != "main.go" {
+		t.Fatalf("duplicate paths leaked into freshness: %+v", fresh)
+	}
+}
+
+func TestNonGitWalkIgnoresNonSourcesForSourceLimitAndEnforcesWalkEntryCap(t *testing.T) {
+	origSources, origEntries := maxNonGitSourceFiles, maxNonGitWalkEntries
+	t.Cleanup(func() {
+		maxNonGitSourceFiles, maxNonGitWalkEntries = origSources, origEntries
+	})
+	maxNonGitSourceFiles = 3
+	maxNonGitWalkEntries = 50
+
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package p\nfunc A() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Create more non-source files than maxNonGitSourceFiles; they must not
+	// count toward the source file limit.
+	for i := 0; i < 10; i++ {
+		if err := os.WriteFile(filepath.Join(root, fmt.Sprintf("asset-%02d.png", i)), []byte("img"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "graph.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatalf("non-source files tripped source limit: %v", err)
+	}
+
+	// Exceeding the separate walk-entry safety cap must still fail cleanly.
+	maxNonGitWalkEntries = 5
+	if _, err := AnalyzeRepo(root, db); err == nil || !strings.Contains(err.Error(), "directory entries") {
+		t.Fatalf("expected walk-entry cap error, got %v", err)
 	}
 }

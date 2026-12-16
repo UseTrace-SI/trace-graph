@@ -9,6 +9,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/UseTrace-SI/trace-graph/internal/graph"
+	"github.com/UseTrace-SI/trace-graph/internal/store"
 )
 
 // syncBuffer lets the watch command write from its goroutine while the test
@@ -120,5 +123,85 @@ func TestAnalyzeWatchReindexesChangedFile(t *testing.T) {
 	// The re-index was committed before shutdown.
 	if got := string(runContextCLI(t, root, path, "query", "Beta")); !strings.Contains(got, "Beta") {
 		t.Fatalf("watched index is missing the new symbol: %s", got)
+	}
+}
+
+func TestWatchDebounceZeroTriggersImmediately(t *testing.T) {
+	start := time.Unix(0, 0)
+	d := watchDebounce{quiet: 0}
+	// With --debounce 0s, the first stale observation triggers immediately
+	// without waiting an extra interval.
+	if !d.observe("sig-1", true, start) {
+		t.Fatal("quiet=0 did not trigger immediately on first stale signature")
+	}
+	d.reset()
+	if d.observe("sig-1", false, start.Add(time.Millisecond)) {
+		t.Fatal("fresh state should not trigger")
+	}
+}
+
+func TestWatchSignatureChangesOnRepeatedSameFileEdit(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "main.go")
+	if err := os.WriteFile(file, []byte("package p\nfunc Alpha() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fresh := graph.Freshness{State: graph.FreshnessStale, Changed: 1, Paths: []string{"main.go"}}
+	sig1 := watchSignature(root, fresh)
+
+	// Same file, same byte length, edited again immediately: signature must change
+	// so the debounce window restarts.
+	if err := os.WriteFile(file, []byte("package p\nfunc Bravo() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sig2 := watchSignature(root, fresh)
+	if sig1 == sig2 {
+		t.Fatalf("watchSignature stayed identical across same-file edits: %q", sig1)
+	}
+}
+
+func TestAnalyzeWatchRebuildsOnFreshnessMissing(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbFile := filepath.Join(t.TempDir(), "graph.db")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package p\nfunc Alpha() {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dbFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := graph.AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	// Clear repo_state so CheckFreshness reports FreshnessMissing.
+	if _, err := db.Exec("DELETE FROM repo_state WHERE repo=?", root); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := &syncBuffer{}
+	done := make(chan error, 1)
+	go func() {
+		done <- runAnalyzeWatch(ctx, db, root, 5*time.Millisecond, 0, out, out)
+	}()
+
+	waitForOutput(t, out, "rebuild on FreshnessMissing", func(s string) bool {
+		return strings.Contains(s, "analyzed ")
+	})
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("watch exit: %v", err)
+	}
+	fresh, err := graph.CheckFreshness(context.Background(), root, db)
+	if err != nil || fresh.State != graph.FreshnessFresh {
+		t.Fatalf("expected fresh index after FreshnessMissing rebuild, got %+v err=%v", fresh, err)
 	}
 }

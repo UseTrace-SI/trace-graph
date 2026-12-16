@@ -27,7 +27,7 @@ func sqlLimit(limit int) int {
 // lookupDefinitions lists the definitions of a symbol name in file and line
 // order. A limit below 1 is unbounded.
 func lookupDefinitions(ctx context.Context, db *sql.DB, repo, name string, limit int) ([]codeSymbol, error) {
-	rows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE name=? AND repo=? ORDER BY file,line,id LIMIT ?", name, repo, sqlLimit(limit))
+	rows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.name=? AND s.repo=? ORDER BY s.file,s.line,s.id LIMIT ?", name, repo, sqlLimit(limit))
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +35,7 @@ func lookupDefinitions(ctx context.Context, db *sql.DB, repo, name string, limit
 	defs := []codeSymbol{}
 	for rows.Next() {
 		var s codeSymbol
-		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 			return nil, err
 		}
 		defs = append(defs, s)
@@ -67,13 +67,13 @@ type neighborsResult struct {
 func lookupNeighbors(ctx context.Context, db *sql.DB, repo, selector string, limit int) (neighborsResult, error) {
 	result := neighborsResult{Definitions: []codeSymbol{}, Callers: []callerRef{}}
 	scoped := graph.ScopedID(repo, selector)
-	rows, err := db.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE (name=? OR id IN (?,?)) AND repo=? ORDER BY file,line,id LIMIT ?", selector, selector, scoped, repo, sqlLimit(limit))
+	rows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE (s.name=? OR s.id IN (?,?)) AND s.repo=? ORDER BY s.file,s.line,s.id LIMIT ?", selector, selector, scoped, repo, sqlLimit(limit))
 	if err != nil {
 		return result, err
 	}
 	for rows.Next() {
 		var s codeSymbol
-		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 			rows.Close()
 			return result, err
 		}
@@ -85,8 +85,8 @@ func lookupNeighbors(ctx context.Context, db *sql.DB, repo, selector string, lim
 		return result, err
 	}
 	publicSymbols(result.Definitions)
-	rows, err = db.QueryContext(ctx, `SELECT DISTINCT COALESCE(s.id,''),COALESCE(s.file,''),COALESCE(s.name,r.from_symbol),COALESCE(s.kind,''),COALESCE(s.line,0),COALESCE(substr(s.signature,1,2048),''),r.from_symbol,r.file,r.line
- FROM relations r LEFT JOIN relation_targets t ON t.relation_id=r.id LEFT JOIN symbols s ON s.id=t.from_id
+	rows, err = db.QueryContext(ctx, `SELECT DISTINCT COALESCE(s.id,''),COALESCE(s.file,''),COALESCE(s.name,r.from_symbol),COALESCE(s.kind,''),COALESCE(s.line,0),COALESCE(sc.end_line,0),COALESCE(substr(s.signature,1,2048),''),r.from_symbol,r.file,r.line
+ FROM relations r LEFT JOIN relation_targets t ON t.relation_id=r.id LEFT JOIN symbols s ON s.id=t.from_id LEFT JOIN symbol_content sc ON sc.symbol_id=s.id
  WHERE r.repo=? AND r.kind IN ('call','dispatch') AND (t.to_id IN (SELECT id FROM symbols WHERE repo=? AND (name=? OR id IN (?,?))) OR (t.relation_id IS NULL AND r.to_symbol=?)) ORDER BY r.file,r.line LIMIT ?`, repo, repo, selector, selector, scoped, selector, sqlLimit(limit))
 	if err != nil {
 		return result, err
@@ -94,7 +94,7 @@ func lookupNeighbors(ctx context.Context, db *sql.DB, repo, selector string, lim
 	defer rows.Close()
 	for rows.Next() {
 		var c callerRef
-		if err := rows.Scan(&c.ID, &c.File, &c.Name, &c.Kind, &c.Line, &c.Signature, &c.Symbol, &c.CallFile, &c.CallLine); err != nil {
+		if err := rows.Scan(&c.ID, &c.File, &c.Name, &c.Kind, &c.Line, &c.EndLine, &c.Signature, &c.Symbol, &c.CallFile, &c.CallLine); err != nil {
 			return result, err
 		}
 		c.ID = graph.UnscopedID(c.ID)

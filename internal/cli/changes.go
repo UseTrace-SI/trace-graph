@@ -39,7 +39,7 @@ func changesCmd() *cobra.Command {
 		if analyzer != graph.Capabilities().Analyzer {
 			return fmt.Errorf("snapshot analyzer differs; compare snapshots produced by the same parser build")
 		}
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}

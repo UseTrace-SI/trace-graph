@@ -18,9 +18,9 @@ import (
 
 // Inspection must never create or migrate an index. A missing index is an
 // explicit error with an actionable refresh command.
-func readIndex() (*sql.DB, error) { return openReadIndex(dbPath) }
+func readIndex(ctx context.Context) (*sql.DB, error) { return openReadIndex(ctx, dbPath) }
 
-func openReadIndex(file string) (*sql.DB, error) {
+func openReadIndex(ctx context.Context, file string) (*sql.DB, error) {
 	path, err := filepath.Abs(file)
 	if err != nil {
 		return nil, err
@@ -37,7 +37,8 @@ func openReadIndex(file string) (*sql.DB, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(4)
-	if err := store.CheckSchemaVersion(context.Background(), db); err != nil {
+	db.SetMaxIdleConns(4)
+	if err := store.CheckSchemaVersion(ctx, db); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -76,7 +77,7 @@ func transitiveImpactCmd() *cobra.Command {
 		}
 		ctx, cancel := context.WithTimeout(cmd.Context(), 2*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
@@ -153,14 +154,14 @@ func impactFor(ctx context.Context, db *sql.DB, repo, selector, direction string
 	if err := tx.QueryRowContext(ctx, "SELECT indexed_at FROM repo_state WHERE repo=?", repo).Scan(&out.IndexedAt); err != nil {
 		return impactReport{}, fmt.Errorf("index unavailable; run trace-graph refresh: %w", err)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT id,file,name,kind,line,substr(COALESCE(signature,''),1,2048) FROM symbols WHERE repo=? AND (name=? OR id IN (?,?)) ORDER BY file,line,id LIMIT 2", repo, selector, selector, graph.ScopedID(repo, selector))
+	rows, err := tx.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048) FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id WHERE s.repo=? AND (s.name=? OR s.id IN (?,?)) ORDER BY s.file,s.line,s.id LIMIT 2", repo, selector, selector, graph.ScopedID(repo, selector))
 	if err != nil {
 		return impactReport{}, err
 	}
 	var roots []codeSymbol
 	for rows.Next() {
 		var s codeSymbol
-		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+		if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 			rows.Close()
 			return impactReport{}, err
 		}
@@ -237,8 +238,9 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 		params = append(params, limit+1)
 		// Start from the current symbol's edges. Without a fixed join order,
 		// SQLite can scan every relation in the repository for each BFS node.
-		q := `SELECT DISTINCT s.id,s.file,s.name,s.kind,s.line,substr(COALESCE(s.signature,''),1,2048)
+		q := `SELECT DISTINCT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048)
 			FROM relation_targets t CROSS JOIN relations r ON r.id=t.relation_id CROSS JOIN symbols s ON ` + join +
+			` LEFT JOIN symbol_content sc ON sc.symbol_id=s.id` +
 			` WHERE r.repo=? AND s.repo=? AND t.to_id IS NOT NULL AND ` + kinds + ` AND ` + filter + ` ORDER BY s.file,s.line,s.id LIMIT ?`
 		rows, err := tx.QueryContext(ctx, q, params...)
 		if err != nil {
@@ -257,7 +259,7 @@ func expandImpact(ctx context.Context, tx *sql.Tx, out *impactReport, repo, dire
 			}
 			count++
 			var s codeSymbol
-			if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.Signature); err != nil {
+			if err := rows.Scan(&s.ID, &s.File, &s.Name, &s.Kind, &s.Line, &s.EndLine, &s.Signature); err != nil {
 				rows.Close()
 				return err
 			}
@@ -367,7 +369,7 @@ func healthCmd() *cobra.Command {
 	return &cobra.Command{Use: "health", Short: "Report index age, coverage and unresolved relationships as JSON", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		ctx, cancel := context.WithTimeout(cmd.Context(), 2*time.Second)
 		defer cancel()
-		db, err := readIndex()
+		db, err := readIndex(ctx)
 		if err != nil {
 			return err
 		}
