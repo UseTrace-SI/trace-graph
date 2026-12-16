@@ -737,6 +737,12 @@ func TestMCPReadDBPoolGenerationRaceAndPanicRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatalf("acquireReadDB: %v", err)
 		}
+		released := false
+		defer func() {
+			if !released {
+				srv.releaseReadDB(h)
+			}
+		}()
 		srv.readMu.Lock()
 		cached := srv.readHandle
 		dead, refs := h.dead, h.refs
@@ -747,6 +753,7 @@ func TestMCPReadDBPoolGenerationRaceAndPanicRecovery(t *testing.T) {
 		if !dead || refs != 1 {
 			t.Fatalf("expected dead=true refs=1, got dead=%v refs=%d", dead, refs)
 		}
+		released = true
 		srv.releaseReadDB(h)
 		if err := h.db.Ping(); err == nil {
 			t.Fatal("replaced-file handle DB was not closed after releaseReadDB")

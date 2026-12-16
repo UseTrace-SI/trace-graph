@@ -200,6 +200,11 @@ func (s *mcpServer) acquireReadDB(ctx context.Context) (*sharedReadDB, error) {
 		s.resetReadDB()
 		return nil, fmt.Errorf("read index (run trace-graph refresh first): %w", err)
 	}
+	// On Windows, os.Stat loads the volume/file index lazily inside os.SameFile
+	// by reopening the path. Calling SameFile here forces the file ID to be
+	// captured before openReadIndex runs, so replacing path during open is
+	// reliably detected by os.SameFile(info, afterInfo).
+	_ = os.SameFile(info, info)
 	s.readMu.Lock()
 	if s.closed {
 		s.readMu.Unlock()
@@ -236,6 +241,9 @@ func (s *mcpServer) acquireReadDB(ctx context.Context) (*sharedReadDB, error) {
 		return nil, err
 	}
 	afterInfo, afterErr := os.Stat(path)
+	if afterErr == nil {
+		_ = os.SameFile(afterInfo, afterInfo)
+	}
 
 	s.readMu.Lock()
 	if s.closed {
