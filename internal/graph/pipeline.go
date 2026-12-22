@@ -17,6 +17,9 @@ type indexJob struct {
 	// unchanged sources matched their stat key and were not read.
 	unchanged   bool
 	typeChecked bool
+	// oversized sources exceed maxSourceBytes: src holds only their start,
+	// enough to notice when they shrink, and is never parsed.
+	oversized bool
 
 	done      chan struct{}
 	digest    string
@@ -35,6 +38,10 @@ func (j *indexJob) analyze(root string, w *indexWriter, digestPrefix string) {
 		return
 	}
 	j.batch = w.batch(j.rel)
+	if j.oversized {
+		j.batch.failure = "source exceeds 8 MiB; the file's symbols and relationships are left out until it is smaller"
+		return
+	}
 	j.count, j.err = analyzeContained(root, j.rel, j.path, j.src, j.batch)
 	if failure, ok := j.err.(*analyzerPanic); ok {
 		// One file that crashes an analyzer must not take down the index:

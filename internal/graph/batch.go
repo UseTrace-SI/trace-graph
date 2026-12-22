@@ -65,7 +65,8 @@ type fileBatch struct {
 	// shapes collects rename evidence during revision analysis only.
 	shapes map[string]symbolShape
 	err    error
-	// failure replaces the observations of a file whose analysis panicked.
+	// failure replaces the observations of a file that was too large or whose
+	// analysis panicked.
 	failure string
 }
 

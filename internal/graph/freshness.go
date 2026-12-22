@@ -111,7 +111,7 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 		if key := statKey(info, start); key != "" && key == cached.stat {
 			return nil
 		}
-		src, err := io.ReadAll(io.LimitReader(f, 8*1024*1024+1))
+		src, err := io.ReadAll(io.LimitReader(f, maxSourceBytes+1))
 		if err != nil {
 			return err
 		}

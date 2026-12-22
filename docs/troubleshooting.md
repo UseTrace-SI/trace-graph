@@ -48,9 +48,9 @@ generation is still intact and readable.
 
 ### Indexing fails on a large repository
 
-Indexing stops at one minute, 100,000 files, 512 MiB of source or 8 MiB for
-one file, and keeps the previous generation. There is no flag to raise these
-limits. Options:
+Indexing stops at one minute, 100,000 files or 512 MiB of source, and keeps
+the previous generation. A single file over 8 MiB does not stop it: the file
+is skipped with a warning. There is no flag to raise these limits. Options:
 
 - Exclude generated and vendored code with `.traceignore`.
 - Index a subdirectory: `trace-graph --repo services/api analyze`. Each
@@ -67,8 +67,8 @@ pattern; see [`.traceignore`](indexing.md#traceignore).
 
 ### `warning: <file>: ...` during `analyze`
 
-A file's analysis was incomplete, most often two same-named declarations on
-one line in minified code. The rest of the index is fine. `health` lists up
+A file's analysis was incomplete: most often two same-named declarations on
+one line in minified code, or a file over 8 MiB, which is skipped. The rest of the index is fine. `health` lists up
 to 20 such files. Excluding the file with `.traceignore` silences it.
 
 ## Lookups

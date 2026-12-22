@@ -202,7 +202,7 @@ re-analysis. Existing data is kept until that refresh succeeds.
 | Limit | Value |
 | --- | --- |
 | Indexing deadline | 1 minute |
-| Source file size | 8 MiB |
+| Source file size | 8 MiB; a larger file is skipped with a warning |
 | Total source size | 512 MiB |
 | Files | 100,000 |
 | Git path listing | 4 MiB |
@@ -212,7 +212,10 @@ re-analysis. Existing data is kept until that refresh succeeds.
 | `tsconfig.json` reads | 64 KiB per file, 4 MiB per analysis, 16 inheritance levels |
 | Named re-export forwards followed | 16 |
 
-A limit failure fails the run and preserves the previous generation.
+A source file over 8 MiB is left out of the index and recorded as a
+[file warning](commands.md); the rest of the repository is indexed, and the
+file is picked up once it is small enough. Exceeding another indexing limit
+fails the run and preserves the previous generation.
 
 The Go type pass has softer budgets. A checkout with more than 32 MiB of Go
 keeps syntax evidence for every Go call. The pass stops starting packages
