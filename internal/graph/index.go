@@ -102,6 +102,10 @@ type Report struct {
 	Warnings []FileWarning
 }
 
+// maxSourceBytes bounds one source file. A larger one stays in the inventory
+// without observations and with a file warning.
+const maxSourceBytes = 8 << 20
+
 // maxReportedWarnings bounds the file warnings listed in a Report.
 const maxReportedWarnings = 100
 
@@ -280,15 +284,16 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		job.unchanged = job.known && job.key != "" && job.cached.stat == job.key && strings.HasPrefix(job.cached.digest, digestPrefix)
 		size := info.Size()
 		if !job.unchanged {
-			job.src, err = io.ReadAll(io.LimitReader(f, 8*1024*1024+1))
+			job.src, err = io.ReadAll(io.LimitReader(f, maxSourceBytes+1))
 			if err != nil {
 				return err
 			}
 			size = int64(len(job.src))
 			read++
 		}
-		if size > 8*1024*1024 {
-			return fmt.Errorf("source exceeds 8 MiB: %s", rel)
+		job.oversized = size > maxSourceBytes
+		if job.oversized {
+			size = 0 // left out, so it uses none of the budgets below
 		}
 		totalBytes += size
 		if totalBytes > 512*1024*1024 {
@@ -530,8 +535,8 @@ func nullable(s string) any {
 // readUnchangedGoSources reads the Go sources the walk skipped by their stat
 // key (those with a nil src), anchored to the repository root like the walk.
 // A source replaced or removed since then is read as it is now (or left
-// out); its stored stat key no longer matches, so the next refresh analyzes
-// it again.
+// out, also when it outgrew the size limit); its stored stat key no longer
+// matches, so the next refresh analyzes it again.
 func readUnchangedGoSources(root string, sources []goSource) ([]goSource, error) {
 	var anchor *os.Root
 	defer func() {
@@ -555,13 +560,13 @@ func readUnchangedGoSources(root string, sources []goSource) ([]goSource, error)
 			if file == nil {
 				continue
 			}
-			source.src, err = io.ReadAll(io.LimitReader(file, 8*1024*1024+1))
+			source.src, err = io.ReadAll(io.LimitReader(file, maxSourceBytes+1))
 			file.Close()
 			if err != nil {
 				return nil, err
 			}
-			if len(source.src) > 8*1024*1024 {
-				return nil, fmt.Errorf("source exceeds 8 MiB: %s", source.rel)
+			if len(source.src) > maxSourceBytes {
+				continue
 			}
 			if source.src == nil {
 				source.src = []byte{}

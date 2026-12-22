@@ -9,6 +9,15 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 (`trace`, `trace-brain`, `trace-graph`), so its version always equals the
 bundle's.
 
+## [Unreleased] - next: 0.0.3
+
+### Fixed
+
+- **One oversized file no longer stops indexing.** A source over 8 MiB (such
+  as a generated bundle) made every `analyze` and `refresh` fail. It is now
+  left out with a file warning while the rest of the repository is indexed,
+  and is picked up again once it is small enough.
+
 ## [0.0.2] - 2026-12-15
 
 Part of the coordinated 0.0.2 bundle.
