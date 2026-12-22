@@ -9,7 +9,30 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 (`trace`, `trace-brain`, `trace-graph`), so its version always equals the
 bundle's.
 
-## [Unreleased] - next: 0.0.3
+## [Unreleased] - next: 0.0.4
+
+### Added
+
+- **Relevant tests.** `trace-graph tests` and the MCP tool `graph_tests` list
+  the tests that can reach given lines, or everything that changed since a
+  commit, and say what connects each one: calls resolved by types, a SCIP
+  index or an import, a possible implementation of an interface, a file name,
+  or only an equal name. Go, Python, JavaScript and TypeScript tests are
+  recognized. A listed test can reach the code; it has not been run.
+
+### Changed
+
+- **Analyzer `inventory-v19`.** JavaScript and TypeScript tests are recognized
+  as globals (Jest, Mocha), with `.each` tables, options and more runners, and
+  Go calls inside a function that is only stored, returned or registered are
+  marked as such. The first refresh analyzes every file again.
+- **Larger comparisons.** `compare`, and with it the pull request check of the
+  Trace CLI, stopped at 100,000 observations for each side. That is less than
+  the Trace CLI's own repository has. The limit is 500,000 now.
+
+## [0.0.3] - 2026-12-22
+
+Part of the coordinated 0.0.3 bundle.
 
 ### Fixed
 

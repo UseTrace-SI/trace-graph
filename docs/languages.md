@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v18`) | Tree-sitter build (`treesitter-v10`) |
+| Language (extensions) | Default build (`inventory-v19`) | Tree-sitter build (`treesitter-v10`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -28,8 +28,8 @@ Any language with a SCIP indexer can also be brought in through
 
 ## Relationships and resolutions
 
-Relationship kinds are `call`, `import`, `route`, `implements`, `extends` and
-`dispatch`. Hono review evidence also records `route_driver` and `route_test`
+Relationship kinds are `call`, `import`, `route`, `implements`, `extends`,
+`reference` (a function used as a value) and `dispatch`. Hono review evidence also records `route_driver` and `route_test`
 (see [comparing revisions](comparing-revisions.md#review-evidence)).
 
 Every relationship carries a resolution:
@@ -187,6 +187,28 @@ conditions are outside this lexical resolver's scope.
 Committed comparisons use the config from each commit. In a working checkout,
 editing only a config refreshes relation targets without reparsing unchanged
 sources.
+
+## Tests
+
+[`trace-graph tests`](commands.md#tests) needs to know what a test runner
+executes. It goes by the names and registrations that hold without reading a
+runner's configuration:
+
+| Language | What counts as a test |
+| --- | --- |
+| Go | `TestXxx`, `FuzzXxx` and `ExampleXxx` functions in `_test.go` files, and `Test` methods without parameters there (testify suites). Not `TestMain` and not benchmarks. |
+| Python | `test...` functions, and `test...` methods of `Test...` classes, in `test_*.py`, `*_test.py` and `tests.py`; `test...` methods of a class that descends from one named `...TestCase` in any file |
+| JavaScript, TypeScript | `test`, `it` and `specify` in `.test.` and `.spec.` files, with their `describe`, `suite` and `context` groups: as globals (Jest, Mocha, Vitest with globals), or imported from `node:test`, `vitest`, `@jest/globals`, `bun:test`, `mocha`, `@playwright/test`, `ava`, `tape` or `tap`. `.only`, `.each`, `.for`, `.concurrent`, `.skipIf` and similar are followed; what a skipped or planned test calls does not count. |
+
+Titles of JavaScript tests are read when the question is asked. They are never
+stored in the index. A test imported from a file of the repository, such as a
+Playwright fixture, is not recognized. Other languages have no test
+recognition yet: their files can still be listed because of their names.
+
+A function that is only stored, returned or registered does not count as run
+by the code that does so: a command table, an HTTP handler, a decorator's
+wrapper. The link is `dynamic` then. A function passed to an ordinary call,
+like a callback of `sort.Slice`, counts as run.
 
 ## Lexical inventory
 

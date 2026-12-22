@@ -26,6 +26,7 @@ type lexDecl struct {
 	bodyStart, bodyEnd    int // body byte range; bodyStart < 0 when bodyless
 	callable, scope       bool
 	static                bool // statically bound member
+	skipped               bool // a test that does not run
 	exported              bool // JavaScript/TypeScript module export
 	supers                []lexSuper
 	locals                map[string]bool
@@ -125,6 +126,9 @@ func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error
 	hashText := maskSource(lang, src, true)
 	for _, d := range decls {
 		d.id = goSymbolID(rel, d.name, d.line)
+		if d.skipped {
+			continue
+		}
 		out.namespace = lexNamespace(rel, d.container, d.static, d.exported)
 		out.symbol(d.id, d.name, d.kind, d.line, d.signature)
 		out.content(d.id, lexContent(s, hashText, d), d.endLine)
@@ -812,7 +816,7 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 			continue
 		}
 		from := chain[len(chain)-1]
-		if start < from.paramStart && name == from.name {
+		if from.skipped || (start < from.paramStart && name == from.name) {
 			continue
 		}
 		if line, _ := s.position(start); line == from.line && name == from.name {

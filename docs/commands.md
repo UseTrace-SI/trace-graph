@@ -260,6 +260,91 @@ The JSON report has `repo`, `indexed_at`, `symbol`, `direction`, `depth`,
 `line` and `signature`, so callers and callees have the same shape in either
 direction.
 
+### tests
+
+```text
+trace-graph tests FILE:LINE[-LINE]... [--rev REF] [--depth N] [--json]
+trace-graph tests --base REF [--rev REF] [--depth N] [--json]
+```
+
+Lists the tests that can reach some code, and why each one was selected. Name
+the code by its lines, or use `--base` for everything that changed since a
+commit.
+
+```console
+$ trace-graph tests internal/graph/changed_lines.go:47
+Tests that can reach the changed code, from the index:
+
+internal/graph/changed_lines.go:40  RevisionPair.changedLines  (5 callers)
+  typed    internal/graph/changed_lines_test.go:10  TestChangedLines
+           calls it
+  typed    internal/graph/relevant_tests_test.go:101  TestRelevantGoTests
+           reaches it through testsFor, then RevisionPair.TestsForChange
+```
+
+(Output shortened.)
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--base REF` | none | Find the tests for every declaration that changed between this commit and `--rev`. |
+| `--rev REF` | the index; `HEAD` with `--base` | Read this commit instead of the index. |
+| `--depth N` | `5` | How many calls away a test may be, 1–10. |
+| `--json` | off | Protocol-1 report. |
+
+**A listed test can reach the code. Whether it ran, and which lines it ran, is
+not known here.** Only a test report says the first and a coverage report the
+second. The Trace CLI compares this list with test reports; see `trace verify`.
+
+With `--base` or `--rev` the answer comes from committed files. Nothing is
+written, neither to the checkout nor to the index. Otherwise it comes from
+the index, and a file that changed since it was indexed is refused, because
+its line numbers would point at other code.
+
+How it works:
+
+1. The changed lines are matched with the declarations around them, in both
+   versions of the file. Comment and layout changes and declarations that
+   only moved are left out. A decorator or attribute belongs to its
+   declaration.
+2. Callers are followed up to `--depth` calls away, along the relationships
+   the index holds. A chain is as good as its weakest link, and that is the
+   `evidence` of the test at its end.
+3. Code outside every declaration, and variables, have no callers. The test
+   files that load them are listed instead, as whole files.
+4. Test files that import a declaration without a known call, and those named
+   after its file, are added as whole files too.
+
+| Evidence | What connects the test and the code |
+| --- | --- |
+| `typed` | calls resolved by the Go type checker |
+| `scip` | references from an imported SCIP index |
+| `import` | a call through an import statement to one declaration |
+| `lexical` | a call of the only declaration the name can mean |
+| `dynamic` | a possibility: an implementation an interface call may reach, or a function that something stores, returns or registers without running it |
+| `naming` | only the names of the two files |
+| `unknown` | only an equal name; listed when there is nothing better, at most five |
+
+What counts as a test is described in
+[languages](languages.md#tests). The JSON report has:
+
+- `base_commit` and `head_commit`, or `indexed_at` and `freshness`;
+- `changed`: each declaration with `changed_lines` (for lines that were only
+  removed, the line before them), its `callers` outside tests, what it `uses`,
+  its `tests` (`evidence`, `direct`, `distance`, `named`, `via` and `how` in
+  words), `unknown_calls` of its name whose target is not known, and `more`
+  when callers beyond the depth were not followed. `call_targets` is `none`
+  for a language whose calls are not read: an empty list says nothing there;
+- `tests`: what a runner needs to find each one: `file`, `line`, `name`,
+  `runner`, and `package`, `class` or `titles`. `scope` is `test`, `suite` or
+  `file`;
+- `removed` declarations, `changed_tests`, and `skipped` files with a reason
+  (`unsupported_language`, `excluded`, `binary` or `limit`);
+- `truncated`, when a declaration has more tests than are listed (50; see its
+  `test_count`).
+
+At most 400 changed declarations are answered for at once. The command has a
+two-minute deadline.
+
 ### context
 
 ```text
@@ -592,7 +677,7 @@ trace-graph --repo /path/to/repo mcp [--auto-refresh]
 
 Serves the code map of `--repo` to an MCP client over stdin/stdout. Read-only
 lookup tools: `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
-`graph_context`, `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
+`graph_tests`, `graph_context`, `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
 `graph_complexity`, `graph_diagram`, `graph_query` and `graph_map`. Every tool
 result carries `freshness`; `graph_refresh` updates or creates the index
 incrementally (1–60s budget), and `--auto-refresh` refreshes a stale or
@@ -626,7 +711,7 @@ trace-graph capabilities [--json]
 ```
 
 JSON description of the analyzer compiled into this executable: `version`,
-`analyzer` (`inventory-v18` or `treesitter-v10`), `analyzer_versions`,
+`analyzer` (`inventory-v19` or `treesitter-v10`), `analyzer_versions`,
 `languages`, `relationships` and at most eight `limitations`. The output is
 JSON with or without `--json`.
 

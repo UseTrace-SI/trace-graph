@@ -446,17 +446,37 @@ func (b *revisionBatch) stop(success bool) error {
 // A revision can only be analyzed into an ephemeral in-memory index. This
 // prevents a caller accidentally replacing the project's persistent graph.
 func (p *RevisionPair) Analyze(ctx context.Context, side string, db *sql.DB) (RevisionStats, error) {
-	return p.analyze(ctx, side, db, false)
+	return p.analyze(ctx, side, db, analyzeSymbols)
 }
 
 // AnalyzeForReview resolves Go call targets from the committed source and
 // inventory, leaving the working tree and the cached project graph unused.
 func (p *RevisionPair) AnalyzeForReview(ctx context.Context, side string, db *sql.DB) (RevisionStats, error) {
-	return p.analyze(ctx, side, db, true)
+	return p.analyze(ctx, side, db, analyzeCalls)
 }
 
-func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, reviewCalls bool) (RevisionStats, error) {
+// AnalyzeForTests also records what a call through an interface or a passed
+// function may reach, as the project index does.
+func (p *RevisionPair) AnalyzeForTests(ctx context.Context, side string, db *sql.DB) (RevisionStats, error) {
+	return p.analyze(ctx, side, db, analyzeEverything)
+}
+
+// revisionDepth is how much a revision analysis records.
+type revisionDepth int
+
+const (
+	analyzeSymbols revisionDepth = iota
+	analyzeCalls
+	analyzeEverything
+)
+
+// maxRevisionRows bounds the memory of one analyzed revision. A repository
+// of 860 files and 7,000 declarations needs about 140,000 rows.
+const maxRevisionRows = 500000
+
+func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, depth revisionDepth) (RevisionStats, error) {
 	stats := RevisionStats{}
+	reviewCalls := depth != analyzeSymbols
 	selected := p.base
 	if side == "head" {
 		selected = p.head
@@ -522,7 +542,10 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, rev
 			return stats, err
 		}
 	}
-	writer := &indexWriter{tx: tx, moduleOverride: &module, maxRecords: 100000, shapes: map[string]symbolShape{}}
+	writer := &indexWriter{tx: tx, moduleOverride: &module, maxRecords: maxRevisionRows}
+	if depth != analyzeEverything {
+		writer.shapes = map[string]symbolShape{} // refuses ambiguous identities
+	}
 	defer writer.close()
 	var goFiles revisionGoFiles
 	if reviewCalls && goTypesEnabled {
@@ -602,7 +625,7 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, rev
 	}
 	if reviewCalls {
 		typeStats, err := resolveGoTypes(ctx, tx, p.root, module, goFiles.sources, goFiles.overBudget, goTypeOptions{
-			unseenFiles: goFiles.unseen, reviewCalls: true,
+			unseenFiles: goFiles.unseen, reviewCalls: depth == analyzeCalls,
 		})
 		if err != nil {
 			return stats, fmt.Errorf("resolving committed Go calls: %w", err)
@@ -652,4 +675,50 @@ func (p *RevisionPair) IsolatedTypeScriptConfigChanges(base, head RevisionStats,
 	}
 	sort.Strings(changes)
 	return changes
+}
+
+// HeadSource reads files of the pair's head that the analysis may use.
+func (p *RevisionPair) HeadSource(ctx context.Context) SourceReader { return p.source(ctx, p.head) }
+
+func (p *RevisionPair) source(ctx context.Context, side revision) SourceReader {
+	entries := make(map[string]revisionEntry, len(side.entries))
+	for _, entry := range side.entries {
+		entries[entry.file] = entry
+	}
+	return func(file string) ([]byte, bool, error) {
+		entry, ok := entries[file]
+		if !ok || !entry.regular() || entry.size > 8<<20 || p.excluded(file) {
+			return nil, false, nil
+		}
+		batch, err := startRevisionBatch(ctx, p.root)
+		if err != nil {
+			return nil, false, err
+		}
+		defer batch.stop(false)
+		data, err := batch.read(entry, 8<<20)
+		if err != nil {
+			return nil, false, err
+		}
+		return data, true, batch.stop(true)
+	}
+}
+
+// withoutLines lists the files that differ and have no lines in the patch,
+// such as binary files. A file that only moved is not one of them.
+func (p *RevisionPair) withoutLines(changes []fileChange) []fileChange {
+	listed := map[string]bool{}
+	for _, change := range changes {
+		listed[change.Path], listed[change.OldPath] = true, true
+	}
+	base, moved := map[string]revisionEntry{}, map[string]bool{}
+	for _, entry := range p.base.entries {
+		base[entry.file], moved[entry.oid] = entry, true
+	}
+	var out []fileChange
+	for _, entry := range p.head.entries {
+		if !listed[entry.file] && base[entry.file].oid != entry.oid && !moved[entry.oid] && entry.size != 0 {
+			out = append(out, fileChange{Path: entry.file, OldPath: base[entry.file].file})
+		}
+	}
+	return out
 }

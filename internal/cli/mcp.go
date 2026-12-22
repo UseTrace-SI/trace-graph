@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 // shorten them.
 var (
 	mcpToolTimeout     = 2 * time.Second
+	mcpTestsTimeout    = 10 * time.Second // it reads every relationship once
 	mcpCochangeTimeout = 10 * time.Second
 	// mcpFreshnessTimeout bounds the working-tree comparison reported with
 	// every result; a slower check reports freshness "unknown". Its result
@@ -112,6 +115,10 @@ func newMCPServerOptions(repo, db string, options mcpOptions) *mcpServer {
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_impact", Annotations: readOnly("Transitive impact"), Description: "Walk resolved call edges transitively from one symbol (exact name or ID; an ambiguous name is an error that asks for the ID). " +
 		"direction is callers (default: what breaks if it changes), callees (what it depends on) or both; depth 1-20 (default 3); limit 1-200 symbols (default 50); include_dispatch also follows interface dispatch to possible implementations. " +
 		"Unresolved and dynamic calls are never guessed. truncated or deadline_exceeded mark a partial, best-effort result."}, containTool("graph_impact", s.impact))
+	mcp.AddTool(server, &mcp.Tool{Name: "graph_tests", Annotations: readOnly("Relevant tests"), Description: "List the tests that can reach the code at one or more lines of a file, and why each was selected. Run these after changing that code. " +
+		"evidence says what connects them, strongest first: typed (Go type checker), scip, import, lexical, dynamic (an interface implementation, or a function that is only handed on), naming (the file name only) and unknown (an equal name only). " +
+		"A listed test can reach the code; it has not been run, and nothing here says which lines it covers. unknown_calls and more mark callers that could not be followed. " +
+		"depth is how many calls away a test may be (1-10, default 5); limit is the most tests for each declaration (1-50, default 20)."}, containTool("graph_tests", s.tests))
 	mcp.AddTool(server, &mcp.Tool{Name: "graph_context", Annotations: readOnly("Code context"), Description: "Read bounded code context: ranked symbols matching query words (all symbols when query is empty), optionally within one repository-relative path, with up to 50 relationships (calls, imports, routes, implements) touching them. " +
 		"semantic reranks candidates by local hashed-word embeddings of names, signatures and paths (not a learned model). limit is 1-50 symbols (default 20). " +
 		"status is ready, missing_index or needs_refresh; indexed_at is the index time in Unix milliseconds."}, containTool("graph_context", s.context))
@@ -612,6 +619,63 @@ func (s *mcpServer) neighbors(ctx context.Context, _ *mcp.CallToolRequest, in mc
 	}
 	_, err = fitMCPSlice(&out, &out.Definitions, &out.Truncated)
 	return nil, out, err
+}
+
+type mcpTestsInput struct {
+	File  string `json:"file" jsonschema:"repository-relative source file"`
+	Lines string `json:"lines" jsonschema:"a line or range of the file, for example 42 or 40-58; several are separated by commas"`
+	Depth int    `json:"depth,omitempty" jsonschema:"how many calls away a test may be, 1-10 (default 5)"`
+	Limit int    `json:"limit,omitempty" jsonschema:"maximum tests for each declaration, 1-50 (default 20)"`
+}
+
+func (s *mcpServer) tests(ctx context.Context, _ *mcp.CallToolRequest, in mcpTestsInput) (*mcp.CallToolResult, testsReport, error) {
+	limit, err := mcpLimit(in.Limit, 20, 50)
+	if err != nil {
+		return nil, testsReport{}, err
+	}
+	if in.Depth == 0 {
+		in.Depth = 5
+	}
+	if in.Depth < 1 || in.Depth > 10 {
+		return nil, testsReport{}, fmt.Errorf("depth must be 1-10")
+	}
+	if in.File == "" || len(in.File) > 4096 || len(in.Lines) > 4096 {
+		return nil, testsReport{}, fmt.Errorf("file is required, and file and lines hold at most 4096 bytes")
+	}
+	file, err := repositoryPath(in.File)
+	if err != nil {
+		return nil, testsReport{}, err
+	}
+	lines := map[string][]graph.LineRange{}
+	for _, text := range strings.Split(in.Lines, ",") {
+		r, err := graph.ParseLineRange(strings.TrimSpace(text))
+		if err != nil {
+			return nil, testsReport{}, err
+		}
+		lines[file] = append(lines[file], r)
+	}
+	fresh := s.prepare(ctx)
+	ctx, cancel := context.WithTimeout(ctx, mcpTestsTimeout)
+	defer cancel()
+	var report *testsReport
+	if err := s.withReadDB(ctx, func(db *sql.DB) error {
+		var err error
+		report, err = testsFromDB(ctx, db, s.repo, lines, in.Depth)
+		return err
+	}); err != nil {
+		return nil, testsReport{}, err
+	}
+	report.Freshness = fresh
+	report.Limit(limit)
+	full := *report.RelevantTests
+	_, err = fitMCPCount(report, limit, func(n int) {
+		// Limit cuts the lists it is given, so start from the full ones.
+		cut := full
+		cut.Changed = slices.Clone(full.Changed)
+		cut.Limit(n)
+		*report.RelevantTests = cut
+	}, nil)
+	return nil, *report, err
 }
 
 type mcpImpactInput struct {

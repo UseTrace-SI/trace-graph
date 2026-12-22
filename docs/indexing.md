@@ -194,7 +194,10 @@ change source files.
   cleaned on upgrade.
 - Schema 6 adds per-file stat keys.
 
-A new analyzer version (`inventory-v18`, `treesitter-v10`) triggers one full
+Within schema 6, the table `stored_calls` was added without a new number: an
+older binary ignores it and still keeps it correct when it rewrites a file.
+
+A new analyzer version (`inventory-v19`, `treesitter-v10`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits

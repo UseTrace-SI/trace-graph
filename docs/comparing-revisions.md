@@ -13,6 +13,9 @@ repository. There are two mechanisms:
 Both compare *observed symbols* by content hashes. Neither is a proof of
 behaviour, a type-checked diff or a complete file-level Git diff.
 
+For the tests that can reach what changed between two commits, use
+[`trace-graph tests --base REF`](commands.md#tests).
+
 ## snapshot
 
 ```sh

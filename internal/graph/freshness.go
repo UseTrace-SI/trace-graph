@@ -189,6 +189,26 @@ func freshnessInterrupted(ctx context.Context, out Freshness, err error) (Freshn
 	return out, err
 }
 
+// CheckIndexedFile fails when source is not the content the index holds for a
+// file, whose line numbers then no longer fit.
+func CheckIndexedFile(ctx context.Context, db Querier, repo, file string, source []byte) error {
+	root, err := canonicalRoot(repo)
+	if err != nil {
+		return err
+	}
+	var digest string
+	err = db.QueryRowContext(ctx, "SELECT digest FROM file_cache_v2 WHERE repo=? AND path=?", root, file).Scan(&digest)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return fmt.Errorf("%s is not in the index; run trace-graph refresh", file)
+	case err != nil:
+		return err
+	case !strings.HasSuffix(digest, fmt.Sprintf(":%x", sha256.Sum256(source))):
+		return fmt.Errorf("%s changed since it was indexed; run trace-graph refresh", file)
+	}
+	return nil
+}
+
 func readFileCache(ctx context.Context, db Querier, repo string) (map[string]cachedFile, error) {
 	rows, err := db.QueryContext(ctx, "SELECT path,digest,COALESCE(stat,'') FROM file_cache_v2 WHERE repo=?", repo)
 	if err != nil {
