@@ -5,6 +5,7 @@ package graph
 import (
 	"go/ast"
 	"go/parser"
+	"go/scanner"
 	"go/token"
 	"strconv"
 	"strings"
@@ -389,6 +390,49 @@ func goInterfaceMethods(file *ast.File) []*ast.Ident {
 		return true
 	})
 	return names
+}
+
+type goUnparsedName struct {
+	name string
+	line int
+}
+
+// goUnparsedNames lists the names in a Go file that does not parse, each once
+// and without those that only declare a function or method.
+func goUnparsedNames(src []byte) []goUnparsedName {
+	fset := token.NewFileSet()
+	file := fset.AddFile("", -1, len(src))
+	var scan scanner.Scanner
+	scan.Init(file, src, func(token.Position, string) {}, 0)
+	var names []goUnparsedName
+	seen := map[string]bool{}
+	// declares is true where the name of a declared function can follow:
+	// after "func" and after the receiver behind it.
+	declares, receiver, depth := false, false, 0
+	for {
+		pos, tok, lit := scan.Scan()
+		switch {
+		case tok == token.EOF:
+			return names
+		case tok == token.FUNC:
+			declares, receiver, depth = true, false, 0
+			continue
+		case declares && tok == token.LPAREN:
+			declares, receiver, depth = false, true, 1
+			continue
+		case receiver && tok == token.LPAREN:
+			depth++
+		case receiver && tok == token.RPAREN:
+			if depth--; depth == 0 {
+				declares, receiver = true, false
+				continue
+			}
+		case tok == token.IDENT && !declares && lit != "_" && !seen[lit]:
+			seen[lit] = true
+			names = append(names, goUnparsedName{lit, file.PositionFor(pos, false).Line})
+		}
+		declares = false
+	}
 }
 
 func goDirectiveNames(file *ast.File) []goDirective {

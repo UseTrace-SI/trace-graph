@@ -45,6 +45,9 @@ bundle's.
   their package requires, to methods used through a value whose type comes
   from a dependency, and to any Go code when the type pass was skipped because
   the repository has more than 32 MiB of it. These have low confidence now.
+- **Go files with a syntax error.** Such a file gives no calls, so functions
+  used only there were listed as certainly dead while it was being edited. What
+  it names has low confidence now.
 - **Nested Go modules.** Packages of a module below the repository root, or in
   a repository without a root `go.mod`, import each other by that module's
   path. Such calls resolve now; before, the functions they call were listed as

@@ -183,3 +183,36 @@ func TestDeadCodeIsUncertainWithoutTypeChecking(t *testing.T) {
 		t.Errorf("not type-checked: %v\n%s", err, out)
 	}
 }
+
+// A file that is being edited may not parse. What it names can be in use.
+func TestDeadCodeAllowsForFilesWithSyntaxErrors(t *testing.T) {
+	confidence, reason := deadCodeIn(t, map[string]string{
+		"go.mod": "module example.com/a\n\ngo 1.24\n",
+		"internal/x/x.go": `package x
+
+type T struct{}
+
+func (T) stop() {}
+func Used()     {}
+func Unused()   {}
+func helper()   {}
+func alone()    {}
+`,
+		"internal/x/broken.go": `package x
+
+// alone is only named in a comment.
+func (t T) declared() {
+	helper()
+	t.stop()
+	if {
+}
+`,
+		"cmd/main.go": "package main\n\nimport \"example.com/a/internal/x\"\n\nfunc main() {\n\tx.Used(\n}\n",
+		// An unexported name in another package is another function.
+		"q/q.go": "package q\n\nfunc helper() {}\n",
+	})
+	wantDeadCode(t, confidence, "internal/x.Unused:high internal/x.Used:low internal/x.alone:high internal/x.declared:high internal/x.helper:low internal/x.stop:low q.helper:high")
+	if !strings.Contains(reason["internal/x.helper"], "syntax error") {
+		t.Errorf("reason: %q", reason["internal/x.helper"])
+	}
+}

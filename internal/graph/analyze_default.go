@@ -110,6 +110,12 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {
+		if !out.strict {
+			base := goBlankInitializer(rel)
+			for _, use := range goUnparsedNames(src) {
+				out.relation(goReferenceRelationID(base, use.name, GoUnparsedHint), "", "(file with a syntax error)", use.name, "reference", use.line, GoUnparsedHint)
+			}
+		}
 		return analyzeRegexFile(repo, rel, string(src), out)
 	}
 	out.namespace = pathpkg.Dir(rel) + "|" + file.Name.Name

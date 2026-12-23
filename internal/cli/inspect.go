@@ -734,6 +734,8 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 		if confidence == "high" {
 			if use := goTypes.uses[goPackageName{path.Dir(c.File), c.Kind, c.Name}]; use != "" {
 				confidence, reason = "low", use
+			} else if goTypes.unparsedUse(c.codeSymbol) {
+				confidence, reason = "low", "a Go file with a syntax error names it, so its calls are not known"
 			}
 		}
 		if confidence == "low" && !all {
@@ -757,12 +759,22 @@ type goEvidence struct {
 	// uses are the names of a package that may be used in a way that has no
 	// known target, with the reason.
 	uses map[goPackageName]string
+	// unparsed are the names used in files with a syntax error: by directory,
+	// and in any directory under "".
+	unparsed map[goPackageName]bool
+}
+
+// unparsedUse reports whether a file with a syntax error may use a function
+// or method: one of its package, or any file if it is exported.
+func (e goEvidence) unparsedUse(s codeSymbol) bool {
+	return e.unparsed[goPackageName{dir: path.Dir(s.File), name: s.Name}] ||
+		token.IsExported(s.Name) && e.unparsed[goPackageName{name: s.Name}]
 }
 
 type goPackageName struct{ dir, kind, name string }
 
 func loadGoEvidence(ctx context.Context, db *sql.DB, repo string) (goEvidence, error) {
-	evidence := goEvidence{uses: map[goPackageName]string{}}
+	evidence := goEvidence{uses: map[goPackageName]string{}, unparsed: map[goPackageName]bool{}}
 	var complete int
 	var detail string
 	switch err := db.QueryRowContext(ctx, "SELECT complete,detail FROM repo_resolution WHERE repo=?", repo).Scan(&complete, &detail); err {
@@ -796,6 +808,11 @@ func loadGoEvidence(ctx context.Context, db *sql.DB, repo string) (goEvidence, e
 		var file, name, kind, hint string
 		if err := rows.Scan(&file, &name, &kind, &hint); err != nil {
 			return evidence, err
+		}
+		if hint == graph.GoUnparsedHint {
+			evidence.unparsed[goPackageName{dir: path.Dir(file), name: name}] = true
+			evidence.unparsed[goPackageName{name: name}] = true
+			continue
 		}
 		key, reason := goPackageName{path.Dir(file), "method", name}, "a "+kind+" of this name in its package has no known target"
 		switch hint {

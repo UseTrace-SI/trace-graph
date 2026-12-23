@@ -47,6 +47,10 @@ const goMethodValueHint = "method-value"
 // Go file declares. A method of that name can be required without a call.
 const GoInterfaceMethodHint = "interface-method"
 
+// GoUnparsedHint marks the names used in a Go file with a syntax error. Such
+// a file gives no calls, but what it names may be in use.
+const GoUnparsedHint = "unparsed"
+
 // goPackageValueHint marks the uses of package-level variables and constants
 // that the Go type pass found. They are rebuilt with every pass too.
 const goPackageValueHint = "package-value"
