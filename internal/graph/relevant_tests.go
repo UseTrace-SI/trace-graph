@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"fmt"
 	pathpkg "path"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -48,6 +49,9 @@ type ChangedCode struct {
 	// Calls says how this language's call targets are found: types, lexical
 	// or none. With none, tests cannot be found by what they call.
 	Calls string `json:"call_targets"`
+	// DeclarationOnly is set for a type without code of its own, such as a
+	// Go struct or a TypeScript interface: no test can run it.
+	DeclarationOnly bool `json:"declaration_only"`
 	// Callers are the declarations outside tests that can lead here.
 	Callers     []LinkedCode `json:"callers"`
 	CallerCount int          `json:"caller_count"`
@@ -87,7 +91,7 @@ type TestLink struct {
 // known to use the changed code.
 type CandidateTest struct {
 	ID      string `json:"id"`
-	Scope   string `json:"scope"` // test, suite or file
+	Scope   string `json:"scope"` // test, suite, file or, for changed tests, helper
 	File    string `json:"file"`
 	Line    int    `json:"line,omitempty"`
 	EndLine int    `json:"end_line,omitempty"`
@@ -129,8 +133,9 @@ type RelevantTests struct {
 	Tests   []CandidateTest `json:"tests"`
 	// Removed declarations no longer exist, so nothing can test them.
 	Removed []CodeRef `json:"removed"`
-	// ChangedTests were edited themselves. That does not show they ran.
-	ChangedTests []CodeRef       `json:"changed_tests"`
+	// ChangedTests were edited themselves, with scope helper for code of a
+	// test file that no runner executes. That does not show they ran.
+	ChangedTests []CandidateTest `json:"changed_tests"`
 	Skipped      []SkippedChange `json:"skipped"`
 	// Truncated is set when a list of tests is shorter than its test_count.
 	Truncated bool `json:"truncated"`
@@ -225,7 +230,7 @@ func relevantTests(ctx context.Context, db *sql.DB, repo string, read, readBase 
 		return nil, err
 	}
 	p := &testPlanner{graph: g, read: read, readBase: readBase, depth: depth, before: map[string]*fileView{}, now: map[declaration]bool{}, tests: map[string]CandidateTest{}, jsTests: map[string][]jsTest{}, packages: map[string]string{}}
-	out := &RelevantTests{Changed: []ChangedCode{}, Tests: []CandidateTest{}, Removed: []CodeRef{}, ChangedTests: []CodeRef{}, Skipped: []SkippedChange{}}
+	out := &RelevantTests{Changed: []ChangedCode{}, Tests: []CandidateTest{}, Removed: []CodeRef{}, ChangedTests: []CandidateTest{}, Skipped: []SkippedChange{}}
 	slices.SortFunc(changes, func(a, b fileChange) int { return strings.Compare(a.Path, b.Path) })
 	for _, s := range g.symbols {
 		p.now[place(s.File, s)] = true
@@ -321,7 +326,7 @@ func (p *testPlanner) addChange(out *RelevantTests, change fileChange) error {
 		if code == nil {
 			code = &ChangedCode{CodeRef: CodeRef{File: change.Path, Kind: "module"}, ID: change.Path, Language: support.Name, Calls: support.CallTargets, Callers: []LinkedCode{}, Uses: []LinkedCode{}, Tests: []TestLink{}}
 			if s != nil {
-				code.CodeRef, code.ID = s.ref(), s.ID
+				code.CodeRef, code.ID, code.DeclarationOnly = s.ref(), s.ID, s.declaresOnly()
 			}
 			touched[s] = code
 			order = append(order, s)
@@ -373,15 +378,15 @@ func (p *testPlanner) addChange(out *RelevantTests, change fileChange) error {
 	for _, s := range order {
 		code := touched[s]
 		if IsTestCode(change.Path) || (s != nil && (s.Kind == "test" || p.graph.testRunner(s) != "")) {
-			ref := code.CodeRef
+			test := &CandidateTest{ID: code.ID, Scope: "helper", File: code.File, Line: code.Line, EndLine: code.EndLine, Name: code.Name}
 			if s != nil {
-				if test, err := p.candidate(s); err != nil {
+				if known, err := p.candidate(s); err != nil {
 					return err
-				} else if test != nil {
-					ref.Name = test.Name
+				} else if known != nil {
+					test = known
 				}
 			}
-			out.ChangedTests = append(out.ChangedTests, ref)
+			out.ChangedTests = append(out.ChangedTests, *test)
 			continue
 		}
 		out.Changed = append(out.Changed, *code)
@@ -410,8 +415,10 @@ func (p *testPlanner) unchanged(file string, s *graphSymbol, code string) bool {
 // reach it.
 func (p *testPlanner) link(code *ChangedCode) error {
 	s := p.graph.symbols[code.ID]
-	if s == nil || s.Kind == "var" { // who reads a variable is not recorded
-		return p.linkModule(code)
+	inGo := strings.HasSuffix(code.File, ".go")
+	if s == nil || s.Kind == "var" && !inGo { // who reads a variable is not recorded
+		p.linkModule(code, map[string]bool{})
+		return nil
 	}
 	root := &reached{symbol: s, stored: code.stored}
 	roots := []*reached{root}
@@ -464,25 +471,28 @@ func (p *testPlanner) link(code *ChangedCode) error {
 			code.Uses = append(code.Uses, LinkedCode{CodeRef: target.ref(), Evidence: edge.evidence, Distance: 1, CallLine: edge.line})
 		}
 	}
-	p.addFiles(code, linked, func(file string) bool { return p.graph.importsFrom(file, s) }, EvidenceImport, "imports it, without a known call")
+	if s.Kind == "var" {
+		p.linkModule(code, linked)
+	} else {
+		p.addFiles(code, linked, func(file string) bool { return p.graph.importsFrom(file, s) }, EvidenceImport, "imports it, without a known call")
+	}
 	return nil
 }
 
 // linkModule selects the test files that load a changed module: running any
 // of their tests runs its code outside the declarations.
-func (p *testPlanner) linkModule(code *ChangedCode) error {
+func (p *testPlanner) linkModule(code *ChangedCode, linked map[string]bool) {
 	inGo := strings.HasSuffix(code.File, ".go")
 	evidence, how := EvidenceImport, "loads this file when its tests run"
 	if code.stored {
 		evidence, how = EvidenceDynamic, how+"; "+storedChange
 	}
-	p.addFiles(code, map[string]bool{}, func(file string) bool {
+	p.addFiles(code, linked, func(file string) bool {
 		if inGo {
 			return strings.HasSuffix(file, "_test.go") && pathpkg.Dir(file) == pathpkg.Dir(code.File)
 		}
 		return slices.ContainsFunc(p.graph.imports[file], func(imp graphImport) bool { return imp.module == code.File })
 	}, evidence, how)
-	return nil
 }
 
 // addFiles selects whole test files: those that import the code, and those
@@ -582,6 +592,8 @@ func testLink(step *reached) TestLink {
 	}
 	how := "calls it"
 	switch {
+	case step.edge.kind == "reference" && step.next.symbol.Kind == "var":
+		how = "uses it"
 	case step.edge.kind == "reference":
 		how = "refers to it"
 	case step.edge.kind == "route_test":
@@ -627,6 +639,24 @@ func (p *testPlanner) subtypes(s *graphSymbol) []*graphSymbol {
 
 func (s *graphSymbol) ref() CodeRef {
 	return CodeRef{File: s.File, Name: s.qualified(), Kind: s.Kind, Line: s.Line, EndLine: s.EndLine}
+}
+
+var jsTypeOnly = regexp.MustCompile(`^\s*(?:export\s+)?(?:default\s+)?(?:declare|interface|type)\s`)
+
+// declaresOnly reports a type without code of its own. The methods of one
+// are declarations themselves. A Java interface may hold constants, so it
+// does not count.
+func (s *graphSymbol) declaresOnly() bool {
+	if s.Kind != "type" {
+		return false
+	}
+	switch pathpkg.Ext(s.File) {
+	case ".go", ".rs":
+		return true
+	case ".ts", ".tsx", ".mts", ".cts":
+		return jsTypeOnly.MatchString(s.Signature)
+	}
+	return false
 }
 
 // hasTests reports a file with something a runner would execute.

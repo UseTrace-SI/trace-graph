@@ -190,7 +190,7 @@ func codeContextFromDB(ctx context.Context, db *sql.DB, repo, path, query string
 			args = append(args, s.ID)
 		}
 		in := strings.Join(placeholders, ",")
-		rows, err := db.QueryContext(ctx, `SELECT r.from_symbol,r.to_symbol,r.kind,r.file,r.line,t.from_id,COALESCE(t.to_id,''),t.resolution FROM relations r JOIN relation_targets t ON t.relation_id=r.id WHERE r.repo=? AND (t.from_id IN (`+in+`) OR t.to_id IN (`+in+`)) ORDER BY r.file,r.line,r.id LIMIT 50`, args...)
+		rows, err := db.QueryContext(ctx, `SELECT r.from_symbol,r.to_symbol,r.kind,r.file,r.line,t.from_id,COALESCE(t.to_id,''),t.resolution FROM relations r JOIN relation_targets t ON t.relation_id=r.id WHERE r.repo=? AND (t.from_id IN (`+in+`) OR t.to_id IN (`+in+`)) ORDER BY r.kind='reference',r.file,r.line,r.id LIMIT 50`, args...)
 		if err != nil {
 			return codeContext{}, err
 		}

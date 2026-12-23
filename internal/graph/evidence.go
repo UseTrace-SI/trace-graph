@@ -50,7 +50,7 @@ func weaker(a, b Evidence) Evidence {
 
 // linkEvidence classifies a stored relationship that has a target.
 func linkEvidence(kind, resolution, hint string, sameFile bool) Evidence {
-	if kind == "dispatch" || kind == "reference" {
+	if kind == "dispatch" || kind == "reference" && hint != goPackageValueHint {
 		return EvidenceDynamic
 	}
 	switch resolution {

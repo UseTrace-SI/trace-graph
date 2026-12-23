@@ -81,7 +81,11 @@ func describeTests(out *RelevantTests) []string {
 		lines = append(lines, "removed "+ref.Name)
 	}
 	for _, ref := range out.ChangedTests {
-		lines = append(lines, "edited test "+ref.Name)
+		line := "edited test " + ref.Name
+		if ref.Scope != "test" {
+			line = "edited " + ref.Scope + " " + ref.Name
+		}
+		lines = append(lines, line)
 	}
 	for _, skipped := range out.Skipped {
 		lines = append(lines, "skipped "+skipped.File+" "+skipped.Reason)
@@ -394,19 +398,20 @@ func TestWhatHasNoTests(t *testing.T) {
 		// Dropped goes, and Moves only moves.
 		"a/a.go":      "package a\n\nconst limit = 4\n\nfunc Moves() int {\n\treturn 2\n}\n\nfunc Kept() int { return limit }\n",
 		"a/gone.go":   "",
-		"a/a_test.go": strings.Replace(before["a/a_test.go"], "{ Kept() }", "{ Kept(); Kept() }", 1),
+		"a/a_test.go": strings.NewReplacer("{ Kept() }", "{ Kept(); Kept() }", "return 1", "return 2").Replace(before["a/a_test.go"]),
 		"lib/tool.rb": "def tool(n)\n  n + 2\nend\n",
 		"notes.md":    "two\n",
 		"logo.bin":    "\x00\x02",
 		"secret/s.go": "package secret\n\nfunc S() { println() }\n",
 	}, 5)
 	expectTests(t, out,
-		"limit <- a_test.go import 1 named file",
+		"limit <- TestKept typed 2 named",
 		"(lib/tool.rb) <- none",
 		"removed Dropped",
 		"removed Old",
 		"removed Old.Run",
 		"edited test TestKept",
+		"edited helper helper",
 		"skipped logo.bin unsupported_language",
 		"skipped notes.md unsupported_language",
 		"skipped secret/s.go excluded",
@@ -415,6 +420,62 @@ func TestWhatHasNoTests(t *testing.T) {
 		if code.File == "lib/tool.rb" && code.Calls != "none" {
 			t.Errorf("Ruby calls are said to be found by %s", code.Calls)
 		}
+	}
+	// A report of the run names a changed test like any other.
+	if test := out.ChangedTests[0]; test.Runner != "go" || test.Package != "example.com/shop/a" || test.File != "a/a_test.go" || test.Line != 5 {
+		t.Errorf("the changed test is described as %+v", test)
+	}
+}
+
+// A changed constant or variable belongs to the tests that use it. Another
+// test of the package only loads it.
+func TestRelevantTestsOfGoValues(t *testing.T) {
+	before := map[string]string{
+		"go.mod": goModule,
+		"a/a.go": "package a\n\nconst limit = 3\n\nconst (\n\tfirst = iota + limit\n\tdouble\n)\n\nvar table = map[string]func() int{\"x\": func() int { return late }}\n\nvar late = 1\n\nvar alone = 1\n\nconst Shared = 1\n\n" +
+			"func Under(n int) bool { return n < double }\n\nfunc Other() int {\n\tlimit := 5\n\treturn limit\n}\n\nfunc Pick(name string) int { return table[name]() }\n",
+		"b/b.go":      "package b\n\nimport \"example.com/shop/a\"\n\nfunc Use() int { return a.Shared }\n",
+		"a/a_test.go": "package a\n\nimport \"testing\"\n\nfunc TestUnder(t *testing.T) { Under(1) }\n\nfunc TestOther(t *testing.T) { Other() }\n\nfunc TestPick(t *testing.T) { Pick(\"x\") }\n",
+		"b/b_test.go": "package b\n\nimport \"testing\"\n\nfunc TestUse(t *testing.T) { Use() }\n",
+	}
+	change := strings.NewReplacer("limit = 3", "limit = 4", "late = 1", "late = 2", "alone = 1", "alone = 2", "Shared = 1", "Shared = 2")
+	expectTests(t, testsFor(t, before, map[string]string{"a/a.go": change.Replace(before["a/a.go"])}, 5),
+		"limit <- TestUnder typed 3 named",
+		// The function that reads it is only kept in a table.
+		"late <- TestPick dynamic 3 named",
+		"alone <- a_test.go import 1 named file",
+		"Shared <- TestUse typed 2",
+		"Shared <- a_test.go import 1 named file",
+	)
+}
+
+// A type without code of its own needs no test; one with initial values or a
+// class body does.
+func TestDeclarationsWithoutCode(t *testing.T) {
+	before := map[string]string{
+		"go.mod":      goModule,
+		"a/a.go":      "package a\n\ntype T struct {\n\tA int\n}\n\ntype I interface {\n\tRun()\n}\n\nvar limit = 3\n",
+		"web/a.ts":    "export interface Shape {\n  a: string;\n}\n\nexport type Name = 'a';\n\nexport declare class Known {\n  a: string;\n}\n\nexport enum Color {\n  Red = 1,\n}\n\nexport class Box {\n  size = 1;\n}\n",
+		"py/a.py":     "class Two:\n    size = 1\n",
+		"rs/a.rs":     "pub struct S {\n    a: u8,\n}\n",
+		"java/A.java": "public interface A {\n    int size = 1;\n}\n",
+		"java/B.java": "public class B {\n    int size = 1;\n}\n",
+	}
+	after := map[string]string{}
+	change := strings.NewReplacer("A int", "A string", "Run()", "Run() error", "limit = 3", "limit = 4", "a: string", "a: number", "'a'", "'b'", "Red = 1", "Red = 2", "size = 1", "size = 2", "a: u8", "a: u16")
+	for name, text := range before {
+		if name != "go.mod" {
+			after[name] = change.Replace(text)
+		}
+	}
+	var got []string
+	for _, code := range testsFor(t, before, after, 5).Changed {
+		got = append(got, fmt.Sprintf("%s %s %v", code.File, code.Name, code.DeclarationOnly))
+	}
+	want := []string{"a/a.go T true", "a/a.go I true", "a/a.go limit false", "java/A.java A false", "java/B.java B false", "py/a.py Two false", "rs/a.rs S true",
+		"web/a.ts Shape true", "web/a.ts Name true", "web/a.ts Known true", "web/a.ts Color false", "web/a.ts Box false"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got:\n  %s\nwant:\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
 	}
 }
 

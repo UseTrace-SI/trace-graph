@@ -19,6 +19,9 @@ bundle's.
   index or an import, a possible implementation of an interface, a file name,
   or only an equal name. Go, Python, JavaScript and TypeScript tests are
   recognized. A listed test can reach the code; it has not been run.
+- **Uses of Go variables and constants.** The type pass records which
+  declarations use a package-level variable or constant, so a changed limit
+  leads to the functions and tests that depend on it.
 
 ### Changed
 
@@ -26,6 +29,8 @@ bundle's.
   as globals (Jest, Mocha), with `.each` tables, options and more runners, and
   Go calls inside a function that is only stored, returned or registered are
   marked as such. The first refresh analyzes every file again.
+- **`context` lists calls first.** Of the 50 relationships it returns, the
+  references now come last.
 - **Larger comparisons.** `compare`, and with it the pull request check of the
   Trace CLI, stopped at 100,000 observations for each side. That is less than
   the Trace CLI's own repository has. The limit is 500,000 now.

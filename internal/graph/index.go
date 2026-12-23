@@ -475,7 +475,7 @@ func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 func resolveRepository(ctx context.Context, tx *sql.Tx, root, module string, goSources []goSource, goOverBudget bool, aliases tsAliases) error {
 	// Edges derived by the Go type pass depend on other files, so they are
 	// always rebuilt. Lexical implements edges belong to their file.
-	if _, err := tx.ExecContext(ctx, "DELETE FROM relations WHERE repo=? AND kind IN ('implements','dispatch','reference') AND id IN (SELECT relation_id FROM relation_targets WHERE hint='implements' OR substr(hint,1,9)='dispatch:' OR hint=?)", root, goMethodValueHint); err != nil {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM relations WHERE repo=? AND kind IN ('implements','dispatch','reference') AND id IN (SELECT relation_id FROM relation_targets WHERE hint='implements' OR substr(hint,1,9)='dispatch:' OR hint IN (?,?))", root, goMethodValueHint, goPackageValueHint); err != nil {
 		return err
 	}
 	if err := resolveCalls(ctx, tx, root); err != nil {

@@ -29,7 +29,9 @@ Any language with a SCIP indexer can also be brought in through
 ## Relationships and resolutions
 
 Relationship kinds are `call`, `import`, `route`, `implements`, `extends`,
-`reference` (a function used as a value) and `dispatch`. Hono review evidence also records `route_driver` and `route_test`
+`reference` (a function used as a value, or a package-level Go variable or
+constant that a declaration uses) and `dispatch`. Hono review evidence also
+records `route_driver` and `route_test`
 (see [comparing revisions](comparing-revisions.md#review-evidence)).
 
 Every relationship carries a resolution:
@@ -86,7 +88,8 @@ never loaded, so their types are unknown.
   attributed to the enclosing function or method, and calls inside
   package-level variable initializers are attributed to that variable.
   References to functions and method values used as callbacks or handlers are
-  recorded as `reference` edges.
+  recorded as `reference` edges, and so are the uses of package-level
+  variables and constants that the type pass finds.
 - **Routes.** HTTP routes registered with net/http or gorilla
   `HandleFunc`/`Handle` (Go 1.22 `"GET /path"` patterns give the method), and
   chi, gin and echo verb methods with a literal path, become `route` edges

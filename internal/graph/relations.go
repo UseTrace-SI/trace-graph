@@ -43,6 +43,10 @@ func goSymbolID(rel, name string, line int) string {
 // edges.
 const goMethodValueHint = "method-value"
 
+// goPackageValueHint marks the uses of package-level variables and constants
+// that the Go type pass found. They are rebuilt with every pass too.
+const goPackageValueHint = "package-value"
+
 // goRelationID is the unscoped identity of a call relation.
 func goRelationID(fromID, callee string, line, column int) string {
 	return fromID + "->" + callee + ":" + strconv.Itoa(line) + ":" + strconv.Itoa(column)

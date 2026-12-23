@@ -309,8 +309,10 @@ How it works:
 2. Callers are followed up to `--depth` calls away, along the relationships
    the index holds. A chain is as good as its weakest link, and that is the
    `evidence` of the test at its end.
-3. Code outside every declaration, and variables, have no callers. The test
-   files that load them are listed instead, as whole files.
+3. A Go constant or package variable is followed to the functions that use
+   it. Code outside every declaration has no users: the test files that load
+   it are listed instead, as whole files. They are listed for a constant or
+   variable too, as a weaker answer than a test that uses it.
 4. Test files that import a declaration without a known call, and those named
    after its file, are added as whole files too.
 
@@ -333,11 +335,14 @@ What counts as a test is described in
   its `tests` (`evidence`, `direct`, `distance`, `named`, `via` and `how` in
   words), `unknown_calls` of its name whose target is not known, and `more`
   when callers beyond the depth were not followed. `call_targets` is `none`
-  for a language whose calls are not read: an empty list says nothing there;
+  for a language whose calls are not read: an empty list says nothing there.
+  `declaration_only` marks a type without code of its own, such as a Go struct
+  or a TypeScript interface, which no test can run;
 - `tests`: what a runner needs to find each one: `file`, `line`, `name`,
   `runner`, and `package`, `class` or `titles`. `scope` is `test`, `suite` or
   `file`;
-- `removed` declarations, `changed_tests`, and `skipped` files with a reason
+- `removed` declarations; `changed_tests`, described like `tests`, with scope
+  `helper` for other code of a test file; and `skipped` files with a reason
   (`unsupported_language`, `excluded`, `binary` or `limit`);
 - `truncated`, when a declaration has more tests than are listed (50; see its
   `test_count`).
