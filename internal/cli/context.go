@@ -41,7 +41,8 @@ type codeContext struct {
 	Symbols   []codeSymbol   `json:"symbols"`
 	Relations []codeRelation `json:"relations"`
 	Analysis  graph.Analysis `json:"analysis"`
-	// Truncated marks a result shortened to fit an output bound.
+	// Truncated marks a result shortened to fit an output bound, or a
+	// semantic search that ran out of time.
 	Truncated bool `json:"truncated,omitempty"`
 	// Freshness is reported by the MCP server only; the CLI protocol-1
 	// status values stay ready, missing_index and needs_refresh.
@@ -140,6 +141,8 @@ func codeContextFromDB(ctx context.Context, db *sql.DB, repo, path, query string
 			return codeContext{}, err
 		}
 		out.Symbols = append(out.Symbols, symbols...)
+		// Without this, an unfinished search looks like one without matches.
+		out.Truncated = ctx.Err() != nil
 	} else if trimmedQuery != "" {
 		// FTS and path filters are applied together; a supplied --path
 		// must not silently discard --query. Punctuation-only queries have
