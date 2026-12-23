@@ -668,12 +668,23 @@ func (s *mcpServer) tests(ctx context.Context, _ *mcp.CallToolRequest, in mcpTes
 	report.Freshness = fresh
 	report.Limit(limit)
 	full := *report.RelevantTests
-	_, err = fitMCPCount(report, limit, func(n int) {
+	ok, err := fitMCPCount(report, limit, func(n int) {
 		// Limit cuts the lists it is given, so start from the full ones.
 		cut := full
 		cut.Changed = slices.Clone(full.Changed)
 		cut.Limit(n)
 		*report.RelevantTests = cut
+	}, nil)
+	if err != nil || ok {
+		return nil, *report, err
+	}
+	if ok, err = fitMCPSlice(report, &report.ChangedTests, &report.Truncated); err != nil || ok {
+		return nil, *report, err
+	}
+	full = *report.RelevantTests
+	_, err = fitMCPCount(report, len(full.Changed), func(n int) {
+		*report.RelevantTests = full
+		report.LimitCode(n)
 	}, nil)
 	return nil, *report, err
 }

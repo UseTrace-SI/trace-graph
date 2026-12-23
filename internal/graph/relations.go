@@ -43,6 +43,10 @@ func goSymbolID(rel, name string, line int) string {
 // edges.
 const goMethodValueHint = "method-value"
 
+// GoInterfaceMethodHint marks the unexported methods that an interface of a
+// Go file declares. A method of that name can be required without a call.
+const GoInterfaceMethodHint = "interface-method"
+
 // goPackageValueHint marks the uses of package-level variables and constants
 // that the Go type pass found. They are rebuilt with every pass too.
 const goPackageValueHint = "package-value"

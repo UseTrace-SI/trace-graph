@@ -93,7 +93,7 @@ spelling, then pass the name or ID.
 Reasons a real call is missing:
 
 - The binary is a Tree-sitter build, which resolves no calls
-  (`trace-graph capabilities` shows `treesitter-v10`).
+  (`trace-graph capabilities` shows `treesitter-v11`).
 - The language has lexical inventory only (no calls).
 - The call goes through an interface. Try `impact --include-dispatch`.
 - The call is made through a dynamic function value, reflection, on

@@ -284,8 +284,21 @@ func TestGoTypesSourceBudgetKeepsSyntaxEvidence(t *testing.T) {
 		"Use->Run@11":  {"unresolved", ""},
 	})
 	var detail string
-	if err := db.QueryRow("SELECT detail FROM repo_resolution WHERE repo=?", root).Scan(&detail); err != nil || !strings.Contains(detail, `"reason":"go_source_budget"`) {
+	if err := db.QueryRow("SELECT detail FROM repo_resolution WHERE repo=?", root).Scan(&detail); err != nil || !strings.Contains(detail, `"status":"skipped","reason":"go_source_budget"`) {
 		t.Fatalf("budget skip not recorded: %s %v", detail, err)
+	}
+	// Another pass would be skipped too, so the index is up to date.
+	if _, err := db.Exec("UPDATE relation_targets SET resolution='mark' WHERE resolution='lexical'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	if edge := goEdges(t, db, root, "call")["Use->Run@10"]; edge.resolution != "mark" {
+		t.Fatalf("an unchanged refresh repeated the resolution: %+v", edge)
+	}
+	if fresh, err := CheckFreshness(context.Background(), root, db); err != nil || fresh.State != FreshnessFresh {
+		t.Fatalf("freshness: %+v %v", fresh, err)
 	}
 }
 
@@ -410,5 +423,72 @@ func TestRegressionGoTypesNeverResolveThroughUnseenCode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Packages of a nested module import each other by its path, not by the root
+// module's.
+func TestGoTypesResolveNestedModules(t *testing.T) {
+	files := map[string]string{
+		"go.mod":            "module example.com/root\n",
+		"a/a.go":            "package a\n\nimport \"example.com/tools/run\"\n\nfunc FromRoot() { run.Do() }\n",
+		"tools/go.mod":      "module example.com/tools\n",
+		"tools/run/run.go":  "package run\n\nfunc Do() {}\n",
+		"tools/main.go":     "package main\n\nimport \"example.com/tools/run\"\n\nfunc FromTools() { run.Do() }\n",
+		"copy1/go.mod":      "module example.com/copy\n",
+		"copy1/run/run.go":  "package run\n\nfunc Do() {}\n",
+		"copy2/go.mod":      "module example.com/copy\n",
+		"copy2/run/run.go":  "package run\n\nfunc Do() {}\n",
+		"copy2/main.go":     "package main\n\nimport \"example.com/copy/run\"\n\nfunc FromCopy() { run.Do() }\n",
+		"rootcopy/go.mod":   "module example.com/root\n",
+		"rootcopy/b/b.go":   "package b\n\nfunc Do() {}\n",
+		"b/b.go":            "package b\n\nfunc Do() {}\n",
+		"c/c.go":            "package c\n\nimport \"example.com/root/b\"\n\nfunc FromC() { b.Do() }\n",
+		"testdata/x/go.mod": "module example.com/x\n",
+	}
+	db, root := goTypeFixture(t, files)
+	check := func(want map[string]goEdge) {
+		t.Helper()
+		expectEdges(t, goEdges(t, db, root, "call"), want)
+	}
+	want := map[string]goEdge{
+		"FromRoot->Do@5":  {"typed", "tools/run/run.go:Do:3"},
+		"FromTools->Do@5": {"typed", "tools/run/run.go:Do:3"},
+		"FromC->Do@5":     {"typed", "b/b.go:Do:3"},
+		"FromCopy->Do@5":  {"unresolved", ""}, // either copy
+	}
+	check(want)
+
+	refresh := func() {
+		t.Helper()
+		if _, err := AnalyzeRepo(root, db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only a changed module path makes the pass run again.
+	mark := func() bool {
+		t.Helper()
+		var marked int
+		if err := db.QueryRow("SELECT count(*) FROM relation_targets WHERE resolution='mark'").Scan(&marked); err != nil {
+			t.Fatal(err)
+		}
+		return marked > 0
+	}
+	if _, err := db.Exec("UPDATE relation_targets SET resolution='mark' WHERE resolution='typed'"); err != nil {
+		t.Fatal(err)
+	}
+	refresh()
+	if !mark() {
+		t.Fatal("an unchanged refresh repeated the type pass")
+	}
+	revisionTestWrite(t, root, "tools/go.mod", "module example.com/renamed\n")
+	if fresh, err := CheckFreshness(context.Background(), root, db); err != nil || fresh.State != FreshnessStale {
+		t.Fatalf("freshness after the module was renamed: %+v %v", fresh, err)
+	}
+	refresh()
+	want["FromRoot->Do@5"], want["FromTools->Do@5"] = goEdge{"unresolved", ""}, goEdge{"unresolved", ""}
+	check(want)
+	if fresh, err := CheckFreshness(context.Background(), root, db); err != nil || fresh.State != FreshnessFresh {
+		t.Fatalf("freshness after a refresh: %+v %v", fresh, err)
 	}
 }

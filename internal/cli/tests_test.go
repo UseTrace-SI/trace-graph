@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,5 +174,58 @@ func TestMCPTests(t *testing.T) {
 		if msg := callMCP(t, client, "graph_tests", args, &report); !strings.Contains(msg, want) {
 			t.Errorf("%v: %q, want %q", args, msg, want)
 		}
+	}
+}
+
+// An answer about many declarations keeps the size limit and names what it
+// leaves out.
+func TestMCPTestsStayWithinTheSizeLimit(t *testing.T) {
+	if !strings.HasPrefix(graph.Capabilities().Analyzer, "inventory") {
+		t.Skip("the tree-sitter build resolves no calls")
+	}
+	root, write := testsRepo(t)
+	var code, tests strings.Builder
+	code.WriteString("package pay\n")
+	tests.WriteString("package pay\n\nimport \"testing\"\n")
+	const declarations = 390
+	for i := range declarations {
+		fmt.Fprintf(&code, "func HandleTheRequestNumber%04dWithALongName() int { return 1 }\n", i)
+		fmt.Fprintf(&tests, "func TestTheRequestNumber%04dWithALongName(t *testing.T) { HandleTheRequestNumber%04dWithALongName() }\n", i, i)
+	}
+	write("pay/many.go", code.String())
+	write("pay/many_test.go", tests.String())
+	client := connectMCP(t, root, filepath.Join(t.TempDir(), "graph.db"))
+	var refreshed mcpRefreshOutput
+	if msg := callMCP(t, client, "graph_refresh", nil, &refreshed); msg != "" {
+		t.Fatal(msg)
+	}
+	ask := func(file, lines string) testsReport {
+		t.Helper()
+		var report testsReport
+		if msg := callMCP(t, client, "graph_tests", map[string]any{"file": file, "lines": lines}, &report); msg != "" {
+			t.Fatal(msg)
+		}
+		encoded, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(encoded) > maxMCPBytes {
+			t.Errorf("%s:%s: %d bytes", file, lines, len(encoded))
+		}
+		return report
+	}
+	report := ask("pay/many.go", fmt.Sprintf("2-%d", declarations+1))
+	kept := len(report.Changed)
+	if !report.Truncated || kept == 0 || kept == declarations || len(report.Skipped) != 1 {
+		t.Fatalf("truncated %v with %d declarations, skipped %+v", report.Truncated, kept, report.Skipped)
+	}
+	if left := report.Skipped[0]; left.Reason != graph.SkippedLimit || len(left.Lines) != 1 || left.Lines[0] != (graph.LineRange{Start: kept + 2, End: declarations + 1}) {
+		t.Errorf("after %d declarations, skipped %+v", kept, left)
+	}
+	if report := ask("pay/many_test.go", fmt.Sprintf("4-%d", declarations+3)); !report.Truncated || len(report.ChangedTests) == 0 {
+		t.Errorf("truncated %v with %d changed tests", report.Truncated, len(report.ChangedTests))
+	}
+	if report := ask("pay/many.go", "2-4"); report.Truncated || len(report.Changed) != 3 || len(report.Tests) != 3 || len(report.Skipped) != 0 {
+		t.Errorf("a small answer was cut: %+v", report)
 	}
 }

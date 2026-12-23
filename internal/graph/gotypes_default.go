@@ -147,9 +147,12 @@ func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, source
 		decls:      map[token.Pos]*goDecl{},
 		outcomes:   map[string]goOutcome{},
 		conflicts:  map[string]bool{},
-		stats:      goTypeStats{Status: "complete"},
+		stats:      goTypeStats{Status: "complete", Modules: options.modules},
 	}
-	pass.load(module, sources)
+	if options.modules == nil && module != "" {
+		pass.options.modules = map[string]string{".": module}
+	}
+	pass.load(sources)
 	for _, pkg := range pass.packages {
 		if err := pass.check(pkg); errors.Is(err, errGoTypeBudget) {
 			break
@@ -206,7 +209,7 @@ func importsC(file *ast.File) bool {
 // load groups matching sources into packages: each directory's package with
 // its in-package tests, and its external _test package. A directory whose
 // files declare more than one package is left to syntax evidence.
-func (p *goTypePass) load(module string, sources []goSource) {
+func (p *goTypePass) load(sources []goSource) {
 	byName := make(map[string][]byte, len(sources))
 	for _, source := range sources {
 		byName[source.rel] = source.src
@@ -280,13 +283,7 @@ func (p *goTypePass) load(module string, sources []goSource) {
 			p.stats.SkippedFiles += len(entry.files)
 			continue
 		}
-		path := dir
-		if module != "" {
-			path = module
-			if dir != "." {
-				path = module + "/" + dir
-			}
-		}
+		path, importable := goImportPath(p.options.modules, dir)
 		incomplete := broken[dir] || p.options.unseenFiles(dir, delivered[dir])
 		if incomplete {
 			p.stats.IncompletePackages++
@@ -312,8 +309,24 @@ func (p *goTypePass) load(module string, sources []goSource) {
 			p.packages = append(p.packages, pkg)
 			p.index(pkg)
 		}
-		if len(main.files) > 0 && module != "" {
+		if len(main.files) > 0 && importable {
 			p.byPath[path] = main
+		}
+	}
+}
+
+// goImportPath is the import path of a directory: the path of the nearest
+// module and the rest of the way. Without a module nothing can import it.
+func goImportPath(modules map[string]string, dir string) (path string, importable bool) {
+	for at := dir; ; at = pathpkg.Dir(at) {
+		module, found := modules[at]
+		switch {
+		case found && module == "", !found && at == ".":
+			return dir, false
+		case found && at == ".":
+			return pathpkg.Join(module, dir), true
+		case found:
+			return module + strings.TrimPrefix(dir, at), true
 		}
 	}
 }
@@ -552,8 +565,10 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 }
 
 // methodValueReferences records the module methods root uses as values,
-// such as a callback logger.logf whose receiver is a local variable, which
-// syntax alone cannot attribute.
+// such as a callback logger.logf whose receiver is a local variable, and the
+// functions of other modules in the repository, neither of which syntax alone
+// can attribute. A name of this package on a value of unknown type is
+// recorded without a target: it may be a method.
 func (p *goTypePass) methodValueReferences(file *goTypeFile, info *types.Info, fromID, fromName string, root ast.Node) {
 	seen := map[string]bool{}
 	for _, ref := range goValueReferences(root) {
@@ -561,23 +576,27 @@ func (p *goTypePass) methodValueReferences(file *goTypeFile, info *types.Info, f
 		if !ok {
 			continue
 		}
+		value := goMethodValue{fromID: fromID, fromName: fromName, file: file.rel, line: p.fset.PositionFor(selector.Pos(), false).Line, name: ref.name}
 		selection := info.Selections[selector]
-		if selection == nil || (selection.Kind() != types.MethodVal && selection.Kind() != types.MethodExpr) {
+		if used := info.Uses[selector.Sel]; selection == nil && used == nil {
+			if !token.IsExported(ref.name) && !seen[ref.name] {
+				seen[ref.name] = true
+				p.methodValues = append(p.methodValues, value)
+			}
 			continue
+		} else if fn, ok := used.(*types.Func); ok {
+			signature, _ := fn.Type().(*types.Signature)
+			if signature == nil || signature.Recv() != nil && types.IsInterface(signature.Recv().Type()) {
+				continue // interface method values dispatch dynamically
+			}
+			outcome := p.target(file, fn)
+			if outcome.kind != goTarget || seen[outcome.target] {
+				continue
+			}
+			seen[outcome.target] = true
+			value.target = outcome.target
+			p.methodValues = append(p.methodValues, value)
 		}
-		fn, ok := selection.Obj().(*types.Func)
-		if !ok {
-			continue
-		}
-		if signature, _ := fn.Type().(*types.Signature); signature == nil || signature.Recv() == nil || types.IsInterface(signature.Recv().Type()) {
-			continue // interface method values dispatch dynamically
-		}
-		outcome := p.target(file, fn)
-		if outcome.kind != goTarget || seen[outcome.target] {
-			continue
-		}
-		seen[outcome.target] = true
-		p.methodValues = append(p.methodValues, goMethodValue{fromID: fromID, fromName: fromName, file: file.rel, line: p.fset.PositionFor(selector.Pos(), false).Line, target: outcome.target, name: fn.Name()})
 	}
 }
 
@@ -1171,6 +1190,19 @@ func (p *goTypePass) apply(tx *sql.Tx, repo string) error {
 		}
 	}
 	for _, value := range p.methodValues {
+		if value.target == "" {
+			if !existing[scopedID(repo, value.fromID)] {
+				continue
+			}
+			id := scopedID(repo, goReferenceRelationID(value.fromID, value.name, goMethodValueHint))
+			if _, err := tx.ExecContext(p.ctx, insertRelation, id, repo, value.fromName, value.name, "reference", value.file, value.line); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(p.ctx, insertRelationTarget, id, scopedID(repo, value.fromID), value.file, goMethodValueHint); err != nil {
+				return err
+			}
+			continue
+		}
 		if resolved[[2]string{scopedID(repo, value.fromID), scopedID(repo, value.target)}] {
 			continue
 		}

@@ -143,6 +143,67 @@ func TestRelevantGoTests(t *testing.T) {
 	}
 }
 
+// What a package's init or TestMain runs is run before each of its tests.
+func TestRelevantGoTestsThroughPackageSetup(t *testing.T) {
+	before := map[string]string{
+		"go.mod":           goModule,
+		"conf/conf.go":     "package conf\n\nvar limit int\n\nfunc init() { limit = load() }\n\nfunc load() int { return 1 }\n\nfunc idle() {}\n",
+		"conf/use_test.go": "package conf\n\nimport \"testing\"\n\nfunc TestLimit(t *testing.T) {\n\tif limit != 1 {\n\t\tt.Fatal()\n\t}\n}\n",
+		"db/db.go":         "package db\n\nfunc Open() {}\n",
+		"db/main_test.go":  "package db\n\nimport \"testing\"\n\nfunc TestMain(m *testing.M) { Open(); m.Run() }\n",
+		"db/query_test.go": "package db\n\nimport \"testing\"\n\nfunc TestQuery(t *testing.T) {}\n",
+	}
+	edit := func(name, old, new string) map[string]string {
+		return map[string]string{name: strings.Replace(before[name], old, new, 1)}
+	}
+	out := testsFor(t, before, edit("conf/conf.go", "return 1", "return 2"), 5)
+	expectTests(t, out, "load <- use_test.go import 1 file")
+	if links := out.Changed[0].Tests; len(links) != 1 || links[0].How != "runs it before its tests, through init" {
+		t.Errorf("links: %+v", links)
+	}
+	expectTests(t, testsFor(t, before, edit("conf/conf.go", "load() }", "load() + 1 }"), 5), "init <- use_test.go import 1 file")
+	expectTests(t, testsFor(t, before, edit("db/db.go", "{}", "{ _ = 1 }"), 5), "Open <- query_test.go import 1 file")
+	expectTests(t, testsFor(t, before, edit("conf/conf.go", "idle() {}", "idle() { _ = 1 }"), 5), "idle <- none")
+}
+
+// A test that ignores its parameter need not name it.
+func TestRelevantGoTestsWithUnnamedParameter(t *testing.T) {
+	before := map[string]string{
+		"go.mod":      goModule,
+		"a/a.go":      "package a\n\nfunc Quiet() {}\n",
+		"a/b_test.go": "package a\n\nimport \"testing\"\n\nfunc TestQuiet(*testing.T) { Quiet() }\n\nfunc TestHelper(int) { Quiet() }\n",
+	}
+	expectTests(t, testsFor(t, before, map[string]string{"a/a.go": "package a\n\nfunc Quiet() { _ = 1 }\n"}, 5), "Quiet <- TestQuiet typed 1")
+}
+
+// One generated bundle must not hide the tests of everything else.
+func TestRelevantTestsLeaveOutOversizedSources(t *testing.T) {
+	bundle := strings.Repeat("var a = 1;\n", maxSourceBytes/11+1)
+	before := map[string]string{
+		"go.mod":      goModule,
+		"a/a.go":      "package a\n\nfunc F() int { return 1 }\n",
+		"a/a_test.go": "package a\n\nimport \"testing\"\n\nfunc TestF(t *testing.T) { F() }\n",
+		"bundle.js":   bundle,
+	}
+	after := map[string]string{"a/a.go": strings.Replace(before["a/a.go"], "1", "2", 1)}
+	expectTests(t, testsFor(t, before, after, 5), "F <- TestF typed 1 named")
+	after["bundle.js"] = bundle + "var b = 1;\n"
+	expectTests(t, testsFor(t, before, after, 5), "F <- TestF typed 1 named", "skipped bundle.js limit")
+}
+
+// Nothing shows which class a call on self reaches, so it counts as unknown.
+func TestCallsOnSelfAreUnknownCalls(t *testing.T) {
+	before := map[string]string{
+		"repo.py":      "class Repo:\n    def get(self):\n        return self._load()\n\n    def _load(self):\n        return 1\n",
+		"test_repo.py": "from repo import Repo\n\ndef test_get():\n    assert Repo().get() == 1\n",
+	}
+	out := testsFor(t, before, map[string]string{"repo.py": strings.Replace(before["repo.py"], "return 1", "return 2", 1)}, 5)
+	expectTests(t, out, "Repo._load <- test_repo.py import 1 named file")
+	if n := out.Changed[0].UnknownCalls; n != 1 {
+		t.Errorf("unknown calls: %d, want 1", n)
+	}
+}
+
 // Building a table of commands runs none of them. A test that builds it says
 // nothing about one command, unless it is that command's own test.
 func TestStoredFunctionsAreNotCalls(t *testing.T) {

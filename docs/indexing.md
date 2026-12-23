@@ -123,8 +123,8 @@ file's symbols disappear on the next successful generation.
 
 A refresh with no changed or deleted file, a complete previous type pass and
 unchanged Go file entries (names and types, including ignored and symlinked
-files) in every type-checked directory skips resolution entirely. The entry
-fingerprint is stored in the pass record (`go_types.go_dirs_digest` in
+files) in every type-checked directory skips resolution entirely, unless the
+module path in a nested `go.mod` changed. The fingerprint of both is stored in the pass record (`go_types.go_dirs_digest` in
 `health`), so a pass written by a binary that did not record it is redone
 once. Go sources skipped by their stat key are read only when the type pass
 runs. Editing only a `tsconfig.json` refreshes relationship targets without
@@ -197,7 +197,7 @@ change source files.
 Within schema 6, the table `stored_calls` was added without a new number: an
 older binary ignores it and still keeps it correct when it rewrites a file.
 
-A new analyzer version (`inventory-v19`, `treesitter-v10`) triggers one full
+A new analyzer version (`inventory-v20`, `treesitter-v11`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits
@@ -224,8 +224,8 @@ The Go type pass has softer budgets. A checkout with more than 32 MiB of Go
 keeps syntax evidence for every Go call. The pass stops starting packages
 after 20 seconds, or 15 seconds before the indexing deadline. A pass cut
 short is recorded as partial (`go_types.status` in `health`) and completed by
-the next refresh, even when no file changed. It never loads packages outside
-the analyzed module.
+the next refresh, even when no file changed. It never loads packages from
+outside the repository.
 
 Lookup limits (deadlines, result caps) are listed per command in the
 [command reference](commands.md).

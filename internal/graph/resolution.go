@@ -25,6 +25,9 @@ type goTypeOptions struct {
 	// Revision analysis supplies its Git tree's inventory instead of listing
 	// the checkout. It only needs call targets for review.
 	unseenFiles func(dir string, seen map[string]bool) bool
+	// modules is the checkout's goModules. Revision analysis leaves it out
+	// and resolves the root module alone.
+	modules     map[string]string
 	reviewCalls bool
 }
 
@@ -45,4 +48,7 @@ type goTypeStats struct {
 	Implements         int `json:"implements"`
 	Dispatch           int `json:"dispatch"`
 	DispatchSkipped    int `json:"dispatch_skipped"`
+	// Modules maps each directory with a go.mod to its module path. An empty
+	// path means that imports of the module's packages do not resolve.
+	Modules map[string]string `json:"modules,omitempty"`
 }

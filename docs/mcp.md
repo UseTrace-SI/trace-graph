@@ -144,9 +144,11 @@ A caller carries the caller's declaration (`id`, `file`, `name`, `kind`,
 `via`), `truncated`, `deadline_exceeded` and `analysis`.
 
 `graph_tests` returns the report of [`tests --json`](commands.md#tests) with
-at most `limit` tests for each declaration. A listed test can reach the code;
-it has not been run. A file that changed since it was indexed is an error that
-asks for `graph_refresh`.
+at most `limit` tests for each declaration. To stay within 64 KiB it lists
+fewer tests, then fewer declarations: the lines of those left out are in
+`skipped` with the reason `limit`, and `truncated` is set. A listed test can
+reach the code; it has not been run. A file that changed since it was indexed
+is an error that asks for `graph_refresh`.
 
 `graph_context` returns `protocol`, `repo`, `status`, `indexed_at`,
 `symbols`, `relations` and `analysis`;

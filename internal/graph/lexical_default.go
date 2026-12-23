@@ -774,8 +774,8 @@ var lexCallPatterns = map[string]*regexp.Regexp{
 }
 
 // lexCalls attributes call sites to the innermost enclosing callable. Member
-// calls on expressions (a.b.c(), f().g()), constructor calls and calls on
-// this/self are not observed: their targets are dynamic.
+// calls on expressions (a.b.c(), f().g()) and constructor calls are not
+// observed. Calls on this/self are, without a target: a subclass decides it.
 func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 	var callables []*lexDecl
 	for _, d := range decls {
@@ -805,7 +805,7 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 		if m[2] >= 0 {
 			qualifier = strings.TrimSuffix(s.mask[m[2]:m[3]], "::")
 		}
-		if lexKeywords[lang][name] || qualifier == "this" || qualifier == "self" || qualifier == "cls" || qualifier == "super" {
+		if lexKeywords[lang][name] {
 			continue
 		}
 		if prefix := strings.TrimRight(s.mask[max(0, start-9):start], " \t"); strings.HasSuffix(prefix, "new") || strings.HasSuffix(prefix, "def") || strings.HasSuffix(prefix, "fn") || strings.HasSuffix(prefix, "function") || strings.HasSuffix(prefix, "class") {
@@ -834,6 +834,10 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 			hint = "lexlocal"
 		}
 		if insideRanges(modules, start) && !strings.HasPrefix(qualifier, "crate") {
+			hint = "lexlocal"
+		}
+		switch qualifier {
+		case "this", "self", "cls", "super":
 			hint = "lexlocal"
 		}
 		calls = append(calls, lexCall{offset: start, from: from, name: name, hint: hint})

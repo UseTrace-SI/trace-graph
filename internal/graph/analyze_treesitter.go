@@ -74,7 +74,7 @@ func supportedLanguages() []string {
 	return out
 }
 
-const analyzerVersion = "treesitter-v10"
+const analyzerVersion = "treesitter-v11"
 
 func supportedFile(ext string) bool { _, ok := tsLangs[ext]; return ok }
 

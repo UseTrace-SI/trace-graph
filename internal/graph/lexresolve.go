@@ -339,10 +339,17 @@ func (r *lexResolver) firstFile(candidates ...string) string {
 // uniqueSuffix finds the only indexed file equal to, or ending in "/"+, the
 // given path.
 func (r *lexResolver) uniqueSuffix(paths ...string) string {
+	return r.uniqueBelow(func(string) bool { return true }, paths...)
+}
+
+// uniqueBelow is uniqueSuffix for the paths below the directories that root
+// accepts.
+func (r *lexResolver) uniqueBelow(root func(dir string) bool, paths ...string) string {
 	found := ""
 	for _, path := range paths {
 		for _, file := range r.suffixes[suffixKey(path)] {
-			if file == path || strings.HasSuffix(file, "/"+path) {
+			dir, ok := strings.CutSuffix("./"+file, "/"+path)
+			if ok && root(pathpkg.Clean(dir)) {
 				if found != "" && found != file {
 					return ""
 				}
@@ -515,7 +522,7 @@ func (r *lexResolver) pyModule(from, specifier string) string {
 			return ""
 		}
 		path := strings.Join(parts, "/")
-		return r.uniqueSuffix(path+".py", path+"/__init__.py")
+		return r.uniqueBelow(func(dir string) bool { return r.pyImportRoot(dir, from, parts[0]) }, path+".py", path+"/__init__.py")
 	}
 	base := pathpkg.Dir(from)
 	for i := 1; i < dots; i++ {
@@ -529,6 +536,25 @@ func (r *lexResolver) pyModule(from, specifier string) string {
 		return r.firstFile(pathpkg.Join(base, "__init__.py"))
 	}
 	return r.firstFile(path+".py", pathpkg.Join(path, "__init__.py"))
+}
+
+// pyImportRoot reports a directory from which an absolute import in a file
+// may be read: the repository, or a directory that is not itself a package
+// and that is above the file, a src directory beside it, or the home of a
+// package of the imported name. A module elsewhere only shares its name with
+// what is imported, such as app/logging.py with the standard library.
+func (r *lexResolver) pyImportRoot(dir, from, name string) bool {
+	if dir == "." {
+		return true
+	}
+	if r.files[dir+"/__init__.py"] {
+		return false
+	}
+	above := dir
+	if pathpkg.Base(dir) == "src" {
+		above = pathpkg.Dir(dir)
+	}
+	return above == "." || strings.HasPrefix(from, above+"/") || r.files[pathpkg.Join(dir, name, "__init__.py")]
 }
 
 // rustCrate returns the crate source directory of a file (the nearest

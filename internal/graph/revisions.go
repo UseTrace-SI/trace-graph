@@ -456,7 +456,8 @@ func (p *RevisionPair) AnalyzeForReview(ctx context.Context, side string, db *sq
 }
 
 // AnalyzeForTests also records what a call through an interface or a passed
-// function may reach, as the project index does.
+// function may reach, and leaves out sources over 8 MiB, as the project index
+// does.
 func (p *RevisionPair) AnalyzeForTests(ctx context.Context, side string, db *sql.DB) (RevisionStats, error) {
 	return p.analyze(ctx, side, db, analyzeEverything)
 }
@@ -572,6 +573,9 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, dep
 		}
 		if !supportedFile(strings.ToLower(path.Ext(entry.file))) {
 			continue
+		}
+		if entry.size > maxSourceBytes && depth == analyzeEverything {
+			continue // as in the project index; TestsForChange lists it
 		}
 		if entry.size > 8<<20 || stats.SourceBytes+entry.size > 512<<20 {
 			return stats, fmt.Errorf("revision exceeds 8 MiB per source or 512 MiB total")

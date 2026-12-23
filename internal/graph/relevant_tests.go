@@ -123,7 +123,7 @@ const (
 	SkippedLanguage = "unsupported_language" // no declarations or calls are read
 	SkippedExcluded = "excluded"             // ignored by policy, or not a regular file
 	SkippedBinary   = "binary"
-	SkippedLimit    = "limit" // the change is too large for one answer
+	SkippedLimit    = "limit" // the file or the change is too large
 )
 
 // RelevantTests lists changed code and the tests that can reach it. A test
@@ -137,8 +137,33 @@ type RelevantTests struct {
 	// test file that no runner executes. That does not show they ran.
 	ChangedTests []CandidateTest `json:"changed_tests"`
 	Skipped      []SkippedChange `json:"skipped"`
-	// Truncated is set when a list of tests is shorter than its test_count.
+	// Truncated is set when a list of tests is shorter than its test_count,
+	// or LimitCode left something out.
 	Truncated bool `json:"truncated"`
+}
+
+// LimitCode keeps the first n changed declarations and lists the others'
+// lines as skipped.
+func (r *RelevantTests) LimitCode(n int) {
+	if n >= len(r.Changed) {
+		return
+	}
+	r.Truncated = true
+	r.Skipped = slices.Clone(r.Skipped)
+	left := map[string]int{} // position in r.Skipped by file
+	for _, code := range r.Changed[n:] {
+		at, ok := left[code.File]
+		if !ok {
+			at = len(r.Skipped)
+			left[code.File] = at
+			r.Skipped = append(r.Skipped, SkippedChange{File: code.File, Reason: SkippedLimit})
+		}
+		r.Skipped[at].Lines = append(r.Skipped[at].Lines, code.Changed...)
+	}
+	for _, at := range left {
+		r.Skipped[at].Lines = mergeLines(r.Skipped[at].Lines)
+	}
+	r.Changed = r.Changed[:n]
 }
 
 // Limit keeps the best tests of every changed declaration, at most n of each.
@@ -221,7 +246,22 @@ func (p *RevisionPair) TestsForChange(ctx context.Context, db *sql.DB, depth int
 	if err != nil {
 		return nil, err
 	}
-	return relevantTests(ctx, db, p.root, p.HeadSource(ctx), p.source(ctx, p.base), append(changes, p.withoutLines(changes)...), depth)
+	out, err := relevantTests(ctx, db, p.root, p.HeadSource(ctx), p.source(ctx, p.base), append(changes, p.withoutLines(changes)...), depth)
+	if err != nil {
+		return nil, err
+	}
+	tooLarge := map[string]bool{}
+	for _, entry := range p.head.entries {
+		if entry.regular() && entry.size > maxSourceBytes && !p.excluded(entry.file) {
+			tooLarge[entry.file] = true
+		}
+	}
+	for i := range out.Skipped {
+		if skipped := &out.Skipped[i]; skipped.Reason == SkippedExcluded && tooLarge[skipped.File] {
+			skipped.Reason = SkippedLimit
+		}
+	}
+	return out, nil
 }
 
 func relevantTests(ctx context.Context, db *sql.DB, repo string, read, readBase SourceReader, changes []fileChange, depth int) (*RelevantTests, error) {
@@ -446,7 +486,14 @@ func (p *testPlanner) link(code *ChangedCode) error {
 		}
 	}
 	linked := map[string]bool{} // files with a selected test
+	setups := map[string]*reached{}
+	if packageSetup(s) {
+		setups[pathpkg.Dir(s.File)] = root
+	}
 	for _, step := range found {
+		if dir := pathpkg.Dir(step.symbol.File); packageSetup(step.symbol) && setups[dir] == nil {
+			setups[dir] = step // the best one comes first
+		}
 		if p.graph.testRunner(step.symbol) == "" && step.symbol.Kind != "test" {
 			if !IsTestCode(step.symbol.File) && step.evidence != EvidenceUnknown {
 				code.CallerCount++
@@ -471,12 +518,24 @@ func (p *testPlanner) link(code *ChangedCode) error {
 			code.Uses = append(code.Uses, LinkedCode{CodeRef: target.ref(), Evidence: edge.evidence, Distance: 1, CallLine: edge.line})
 		}
 	}
+	for dir, step := range setups {
+		p.addFiles(code, linked, func(file string) bool {
+			linked[file] = strings.HasSuffix(file, "_test.go") && pathpkg.Dir(file) == dir
+			return linked[file]
+		}, weaker(step.evidence, EvidenceImport), "runs it before its tests, through "+step.symbol.Name)
+	}
 	if s.Kind == "var" {
 		p.linkModule(code, linked)
 	} else {
 		p.addFiles(code, linked, func(file string) bool { return p.graph.importsFrom(file, s) }, EvidenceImport, "imports it, without a known call")
 	}
 	return nil
+}
+
+// packageSetup reports a Go function that a package's test binary runs
+// before every test.
+func packageSetup(s *graphSymbol) bool {
+	return s.Kind == "func" && (s.Name == "init" && strings.HasSuffix(s.File, ".go") || s.Name == "TestMain" && strings.HasSuffix(s.File, "_test.go"))
 }
 
 // linkModule selects the test files that load a changed module: running any

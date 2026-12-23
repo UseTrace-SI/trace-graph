@@ -313,7 +313,11 @@ How it works:
    it. Code outside every declaration has no users: the test files that load
    it are listed instead, as whole files. They are listed for a constant or
    variable too, as a weaker answer than a test that uses it.
-4. Test files that import a declaration without a known call, and those named
+4. Go code that a package's `init` or `TestMain` leads to runs before every
+   test of that package, so its test files are added as whole files. A test of
+   another package that imports this one runs the `init` too, and is not
+   listed.
+5. Test files that import a declaration without a known call, and those named
    after its file, are added as whole files too.
 
 | Evidence | What connects the test and the code |
@@ -333,7 +337,9 @@ What counts as a test is described in
 - `changed`: each declaration with `changed_lines` (for lines that were only
   removed, the line before them), its `callers` outside tests, what it `uses`,
   its `tests` (`evidence`, `direct`, `distance`, `named`, `via` and `how` in
-  words), `unknown_calls` of its name whose target is not known, and `more`
+  words), `unknown_calls` of its name whose target is not known (calls on
+  `self` or `this` are among them; calls on other expressions, such as
+  `a.b.c()`, are not recorded outside Go), and `more`
   when callers beyond the depth were not followed. `call_targets` is `none`
   for a language whose calls are not read: an empty list says nothing there.
   `declaration_only` marks a type without code of its own, such as a Go struct
@@ -343,7 +349,8 @@ What counts as a test is described in
   `file`;
 - `removed` declarations; `changed_tests`, described like `tests`, with scope
   `helper` for other code of a test file; and `skipped` files with a reason
-  (`unsupported_language`, `excluded`, `binary` or `limit`);
+  (`unsupported_language`, `excluded`, `binary`, or `limit` for a source over
+  8 MiB and for declarations beyond the limit below);
 - `truncated`, when a declaration has more tests than are listed (50; see its
   `test_count`).
 
@@ -378,6 +385,8 @@ plus up to 500 symbols in files whose path contains a query word, within
 `--path` when given. Embeddings are local hashed word projections of a
 symbol's split name, signature and file path. They are not a learned model,
 and nothing is sent anywhere.
+When the deadline ends the search early, the answer holds the best matches
+found so far, possibly none, and `"truncated": true`.
 
 ### map
 
@@ -459,8 +468,10 @@ of importable packages (outside `main` and `internal/`), cgo exports,
 
 Each result has a `confidence` (`high` when the index resolves every way the
 symbol could be used, `low` otherwise — such as exported methods that may
-satisfy external interfaces, build variants, lexical-only languages, or a
-partial Go type pass) and, for low confidence, a `reason`. Only
+satisfy external interfaces, methods that an interface of the same package
+declares, a call or method value of the same name without a known target,
+build variants, lexical-only languages, exported functions of a module whose
+imports may be unresolved, or a skipped or partial Go type pass) and, for low confidence, a `reason`. Only
 high-confidence results are listed unless `--all` is given; the count left out
 is printed and reported as `low_confidence_omitted`. `--exclude` skips a file
 by `path.Match` glob or directory prefix and may be repeated (invalid glob
@@ -583,7 +594,7 @@ One JSON object describing the index:
 | `call_resolution` | Call sites by resolution: `typed`, `lexical`, `scip`, `dynamic`, `unresolved`. |
 | `relations` | Relationships by kind: `call`, `import`, `route`, `implements`, `extends`, `dispatch`. |
 | `files_with_warnings`, `file_warnings` | Count, and up to 20 entries, of files whose analysis was incomplete. |
-| `go_types` | Record of the Go type pass: `status`, `packages`, `incomplete_packages`, `files`, `skipped_files`, `type_errors`, `typed_calls`, `dynamic_calls`, `implements`, `dispatch`, `dispatch_skipped`. |
+| `go_types` | Record of the Go type pass: `status`, `packages`, `incomplete_packages`, `files`, `skipped_files`, `type_errors`, `typed_calls`, `dynamic_calls`, `implements`, `dispatch`, `dispatch_skipped`, and `modules`: the module path of each directory with a `go.mod`, empty when imports of it cannot be resolved. |
 | `analysis` | The analyzer description that `capabilities` prints. |
 
 A high `unresolved_calls` count is normal: calls into the standard library
@@ -716,7 +727,7 @@ trace-graph capabilities [--json]
 ```
 
 JSON description of the analyzer compiled into this executable: `version`,
-`analyzer` (`inventory-v19` or `treesitter-v10`), `analyzer_versions`,
+`analyzer` (`inventory-v20` or `treesitter-v11`), `analyzer_versions`,
 `languages`, `relationships` and at most eight `limitations`. The output is
 JSON with or without `--json`.
 

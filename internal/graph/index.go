@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	pathpkg "path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -63,6 +65,46 @@ func readGoMod(root string) (digest, module string, err error) {
 		return "", "", fmt.Errorf("go.mod exceeds 1 MiB")
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(data)), moduleFromText(data), nil
+}
+
+// goModules finds the modules of the given Go directories: the root module,
+// and one for every other directory at or above them that has a go.mod. The
+// path is empty when go.mod gives none.
+func goModules(anchor *os.Root, module string, dirs map[string]bool) map[string]string {
+	modules := map[string]string{}
+	if module != "" {
+		modules["."] = module
+	}
+	checked := map[string]bool{".": true}
+	for dir := range dirs {
+		for ; !checked[dir]; dir = pathpkg.Dir(dir) {
+			checked[dir] = true
+			name := pathpkg.Join(dir, "go.mod")
+			if _, err := anchor.Lstat(name); os.IsNotExist(err) {
+				continue
+			}
+			modules[dir] = ""
+			f, err := openRegularSource(anchor, name)
+			if err != nil || f == nil {
+				continue
+			}
+			if data, err := io.ReadAll(io.LimitReader(f, 1<<20)); err == nil {
+				modules[dir] = moduleFromText(data)
+			}
+			f.Close()
+		}
+	}
+	// An import cannot tell copies of a module apart. The root module wins.
+	copies := map[string]int{}
+	for _, path := range modules {
+		copies[path]++
+	}
+	for dir, path := range modules {
+		if dir != "." && copies[path] > 1 {
+			modules[dir] = ""
+		}
+	}
+	return modules
 }
 
 func goModDigest(root string) (string, error) {
@@ -346,7 +388,7 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		if goSources, err = readUnchangedGoSources(root, goSources); err != nil {
 			return Report{}, fmt.Errorf("reading Go sources: %w", err)
 		}
-		if err := resolveRepository(ctx, tx, root, modName, goSources, goOverBudget, typeScript); err != nil {
+		if err := resolveRepository(ctx, tx, root, modName, goSources, goOverBudget, goDirs, typeScript); err != nil {
 			return Report{}, err
 		}
 		// The fingerprint lives inside the pass record, so a resolution
@@ -431,7 +473,8 @@ func resolutionNeeded(ctx context.Context, tx *sql.Tx, root string, changed bool
 // directories holding type-checked sources. The type pass treats a package
 // whose directory holds a Go file it did not see (ignored, excluded,
 // symlinked) as incomplete, so adding or removing such a file changes typed
-// edges although no indexed source changed. Only entry names are read.
+// edges although no indexed source changed. Of these only entry names are
+// read. The paths of the modules nested in the repository are included too.
 func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 	if !goTypesEnabled || len(dirs) == 0 {
 		return "", nil
@@ -447,6 +490,10 @@ func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 	}
 	sort.Strings(names)
 	h := sha256.New()
+	modules := goModules(anchor, "", dirs)
+	for _, dir := range slices.Sorted(maps.Keys(modules)) {
+		fmt.Fprintf(h, "%s\x00%s\x00", dir, modules[dir])
+	}
 	for _, dir := range names {
 		fmt.Fprintf(h, "%s\x00", dir)
 		handle, err := anchor.Open(dir)
@@ -472,7 +519,7 @@ func goDirectoryDigest(root string, dirs map[string]bool) (string, error) {
 }
 
 // resolveRepository recomputes every relation target of a generation.
-func resolveRepository(ctx context.Context, tx *sql.Tx, root, module string, goSources []goSource, goOverBudget bool, aliases tsAliases) error {
+func resolveRepository(ctx context.Context, tx *sql.Tx, root, module string, goSources []goSource, goOverBudget bool, goDirs map[string]bool, aliases tsAliases) error {
 	// Edges derived by the Go type pass depend on other files, so they are
 	// always rebuilt. Lexical implements edges belong to their file.
 	if _, err := tx.ExecContext(ctx, "DELETE FROM relations WHERE repo=? AND kind IN ('implements','dispatch','reference') AND id IN (SELECT relation_id FROM relation_targets WHERE hint='implements' OR substr(hint,1,9)='dispatch:' OR hint IN (?,?))", root, goMethodValueHint, goPackageValueHint); err != nil {
@@ -484,7 +531,13 @@ func resolveRepository(ctx context.Context, tx *sql.Tx, root, module string, goS
 	if err := resolveLexical(ctx, tx, root, aliases); err != nil {
 		return fmt.Errorf("resolving imports and lexical calls: %w", err)
 	}
-	stats, err := resolveGoTypes(ctx, tx, root, module, goSources, goOverBudget, goTypeOptions{})
+	anchor, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	modules := goModules(anchor, module, goDirs)
+	anchor.Close()
+	stats, err := resolveGoTypes(ctx, tx, root, module, goSources, goOverBudget, goTypeOptions{modules: modules})
 	if err != nil {
 		return fmt.Errorf("resolving Go types: %w", err)
 	}

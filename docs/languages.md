@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v19`) | Tree-sitter build (`treesitter-v10`) |
+| Language (extensions) | Default build (`inventory-v20`) | Tree-sitter build (`treesitter-v11`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -51,7 +51,7 @@ Unresolved and dynamic targets are never guessed. `neighbors`, `impact`,
 
 ## Go
 
-After the per-file pass, every package of the analyzed module is type-checked
+After the per-file pass, every package of the repository's modules is type-checked
 together with `go/types`, using the standard library of the Go toolchain that
 built the binary for nothing but the type checker itself. Module packages are
 imported from the analyzed source; the standard library and dependencies are
@@ -60,6 +60,13 @@ never loaded, so their types are unknown.
 - **Which files.** Files are matched for the host platform without cgo.
   `testdata`, `_` and `.` directories, and directories with more than one
   package, are skipped. In-package and external tests are checked.
+- **Nested modules.** A directory with its own `go.mod` is a module of its
+  own, and its packages are imported by that module's path; `go_types.modules`
+  lists them. Only the type pass knows these paths: a file it does not check
+  resolves imports of the root module alone. When two directories declare the
+  same module path, imports of it stay unresolved, unless one of them is the
+  root module. Whether `go.mod` or `go.work` selects another version of a
+  module is not read.
 - **Typed calls.** A call resolves `typed` through variable and
   factory-return types, cross-file and import aliases, promoted methods and
   fields, and generic instantiations. Anything depending on an unknown type
@@ -102,7 +109,7 @@ never loaded, so their types are unknown.
 The pass has budgets, described in [indexing](indexing.md#limits): 32 MiB of
 Go source per index, and a time budget after which remaining packages keep
 their syntax evidence and the pass is finished by the next refresh. It never
-loads packages outside the analyzed module.
+loads packages from outside the repository.
 
 Consequences worth knowing:
 
@@ -137,7 +144,11 @@ JSX text holding `)` or `}`, can hide such a declaration or implementation.
 - relative JavaScript/TypeScript specifiers, including `./x.js` for a
   `./x.ts` source, and explicit TypeScript path aliases;
 - Python relative modules and unique absolute modules (`import a.b` binds the
-  package `a`);
+  package `a`). An absolute import is read from the repository root, from a
+  directory above the file, from a `src` directory beside one of those, or
+  from any directory that holds a package of that name. A directory with an
+  `__init__.py` is a package and not such a place, so `import logging` does
+  not mean `app/logging.py`;
 - Rust `crate::`/`self::`/`super::` paths and `mod` files;
 - Java class files.
 
@@ -166,7 +177,10 @@ recognized for unchanged names. CommonJS `exports.f = f` and shorthand
 **What never resolves:** names bound as parameters or locals of the caller or
 of any enclosing function, names a file both imports and declares, reassigned
 module-level bindings, calls on `this`/`self` or on expressions, and names
-inside Rust inline `mod` blocks (except `crate::` paths).
+inside Rust inline `mod` blocks (except `crate::` paths). A call directly on
+`this`, `self`, `cls` or `super` is stored without a target, so that
+[`unknown_calls`](commands.md#tests) counts it. A call on another expression
+(`a.b.c()`, `f().g()`) is not stored at all.
 
 **Routes.** Express/Hono-style `obj.method('/path', ..., handler)` calls and
 FastAPI/Flask decorators become routes. An inline handler resolves only when
@@ -199,7 +213,7 @@ runner's configuration:
 
 | Language | What counts as a test |
 | --- | --- |
-| Go | `TestXxx`, `FuzzXxx` and `ExampleXxx` functions in `_test.go` files, and `Test` methods without parameters there (testify suites). Not `TestMain` and not benchmarks. |
+| Go | `TestXxx`, `FuzzXxx` and `ExampleXxx` functions in `_test.go` files, and `Test` methods without parameters there (testify suites). Not `TestMain` and not benchmarks. What a package's `init` or `TestMain` runs is connected to all test files of that package. |
 | Python | `test...` functions, and `test...` methods of `Test...` classes, in `test_*.py`, `*_test.py` and `tests.py`; `test...` methods of a class that descends from one named `...TestCase` in any file |
 | JavaScript, TypeScript | `test`, `it` and `specify` in `.test.` and `.spec.` files, with their `describe`, `suite` and `context` groups: as globals (Jest, Mocha, Vitest with globals), or imported from `node:test`, `vitest`, `@jest/globals`, `bun:test`, `mocha`, `@playwright/test`, `ava`, `tape` or `tap`. `.only`, `.each`, `.for`, `.concurrent`, `.skipIf` and similar are followed; what a skipped or planned test calls does not count. |
 

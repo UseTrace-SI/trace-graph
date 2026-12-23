@@ -95,7 +95,7 @@ var symbolPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^\s*\(?defn-?\s+([A-Za-z_][A-Za-z0-9_-]*)`),
 }
 
-const analyzerVersion = "inventory-v19"
+const analyzerVersion = "inventory-v20"
 
 func supportedFile(ext string) bool { _, ok := langExts[ext]; return ok }
 
@@ -278,6 +278,9 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 				referenced[id] = true
 				out.relation(id, "", "(directive)", directive.name, "reference", line(directive.pos), "identifier")
 			}
+		}
+		for _, method := range goInterfaceMethods(file) {
+			out.relation(goReferenceRelationID(base, method.Name, GoInterfaceMethodHint), "", "(interface)", method.Name, "reference", line(method.Pos()), GoInterfaceMethodHint)
 		}
 	}
 	return n, nil

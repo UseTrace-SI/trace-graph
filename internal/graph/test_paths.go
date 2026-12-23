@@ -45,7 +45,7 @@ func IsTestCode(file string) bool {
 // request.
 var (
 	goTestName      = regexp.MustCompile(`^(Test|Fuzz|Example)($|[^a-z])`)
-	goTestSignature = regexp.MustCompile(`\(\w+ \*\w+\.(T|F)\)$`)
+	goTestSignature = regexp.MustCompile(`\((\w+ )?\*\w+\.(T|F)\)$`)
 	goSuiteMethod   = regexp.MustCompile(`^func \([^)]*\) Test\w*\(\)$`)
 )
 

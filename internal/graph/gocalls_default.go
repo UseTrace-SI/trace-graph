@@ -369,6 +369,28 @@ type goDirective struct {
 	pos  token.Pos
 }
 
+// goInterfaceMethods lists the unexported methods that the file's interfaces
+// declare, unnamed ones and type constraints included. Exported methods can
+// satisfy interfaces of other modules, so their names say nothing.
+func goInterfaceMethods(file *ast.File) []*ast.Ident {
+	var names []*ast.Ident
+	seen := map[string]bool{}
+	ast.Inspect(file, func(node ast.Node) bool {
+		if declared, ok := node.(*ast.InterfaceType); ok {
+			for _, method := range declared.Methods.List {
+				for _, name := range method.Names {
+					if !name.IsExported() && name.Name != "_" && !seen[name.Name] {
+						seen[name.Name] = true
+						names = append(names, name)
+					}
+				}
+			}
+		}
+		return true
+	})
+	return names
+}
+
 func goDirectiveNames(file *ast.File) []goDirective {
 	var names []goDirective
 	for _, decl := range file.Decls {
