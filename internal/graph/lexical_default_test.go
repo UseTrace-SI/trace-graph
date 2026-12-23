@@ -768,3 +768,38 @@ func TestLargeDescribeRetainsNestedTests(t *testing.T) {
 		t.Fatalf("nested test inside >8 KiB describe block was dropped: %+v", calls)
 	}
 }
+
+func TestPythonAbsoluteImportsNeedAnImportRoot(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"app/__init__.py":             "",
+		"app/logging.py":              "def info(m):\n    return m\n",
+		"app/service.py":              "import logging\nfrom app.store import save\n\ndef run():\n    logging.info('x')\n    save()\n",
+		"app/store.py":                "def save():\n    pass\n",
+		"tools/yaml.py":               "def dump():\n    pass\n",
+		"lib/src/kit.py":              "def cut():\n    pass\n",
+		"lib/tests/check.py":          "import kit\nimport yaml\n\ndef check():\n    kit.cut()\n    yaml.dump()\n",
+		"packages/a/core/__init__.py": "",
+		"packages/a/core/x.py":        "def share():\n    pass\n",
+		"packages/b/web/y.py":         "from core.x import share\n\ndef page():\n    share()\n",
+	})
+	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{
+		"run->info@5":   {"unresolved", ""}, // the standard library's
+		"run->save@6":   {"lexical", "app/store.py:save:1"},
+		"check->cut@5":  {"lexical", "lib/src/kit.py:cut:1"},
+		"check->dump@6": {"unresolved", ""}, // an installed package
+		"page->share@4": {"lexical", "packages/a/core/x.py:share:1"},
+	})
+}
+
+func TestLexicalCallsOnSelfAreStoredWithoutTarget(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"repo.py":  "class Repo:\n    def get(self):\n        return self._load()\n\n    def _load(self):\n        return 1\n",
+		"repo.ts":  "export class Store {\n  read() {\n    return this.fetch();\n  }\n  fetch() { return 1; }\n}\n",
+		"Box.java": "class Box {\n  int open() {\n    return this.lift();\n  }\n  int lift() { return 1; }\n}\n",
+	})
+	expectEdges(t, goEdges(t, db, root, "call"), map[string]goEdge{
+		"get->_load@3":  {"unresolved", ""},
+		"read->fetch@3": {"unresolved", ""},
+		"open->lift@3":  {"unresolved", ""},
+	})
+}

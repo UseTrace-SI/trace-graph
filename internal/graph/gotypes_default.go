@@ -98,7 +98,15 @@ type goTypePass struct {
 	// methodValues are method values and expressions (x.M, T.M used as
 	// values) with a type-checked target.
 	methodValues []goMethodValue
+	values       []goPackageValue
 	stats        goTypeStats
+}
+
+// goPackageValue is a use of a package-level variable or constant, stored
+// when it is in a function that its declaration only hands on.
+type goPackageValue struct {
+	goMethodValue
+	stored bool
 }
 
 // goMethodValue is a method used as a value, stored as a reference edge.
@@ -139,9 +147,12 @@ func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, source
 		decls:      map[token.Pos]*goDecl{},
 		outcomes:   map[string]goOutcome{},
 		conflicts:  map[string]bool{},
-		stats:      goTypeStats{Status: "complete"},
+		stats:      goTypeStats{Status: "complete", Modules: options.modules},
 	}
-	pass.load(module, sources)
+	if options.modules == nil && module != "" {
+		pass.options.modules = map[string]string{".": module}
+	}
+	pass.load(sources)
 	for _, pkg := range pass.packages {
 		if err := pass.check(pkg); errors.Is(err, errGoTypeBudget) {
 			break
@@ -198,7 +209,7 @@ func importsC(file *ast.File) bool {
 // load groups matching sources into packages: each directory's package with
 // its in-package tests, and its external _test package. A directory whose
 // files declare more than one package is left to syntax evidence.
-func (p *goTypePass) load(module string, sources []goSource) {
+func (p *goTypePass) load(sources []goSource) {
 	byName := make(map[string][]byte, len(sources))
 	for _, source := range sources {
 		byName[source.rel] = source.src
@@ -272,13 +283,7 @@ func (p *goTypePass) load(module string, sources []goSource) {
 			p.stats.SkippedFiles += len(entry.files)
 			continue
 		}
-		path := dir
-		if module != "" {
-			path = module
-			if dir != "." {
-				path = module + "/" + dir
-			}
-		}
+		path, importable := goImportPath(p.options.modules, dir)
 		incomplete := broken[dir] || p.options.unseenFiles(dir, delivered[dir])
 		if incomplete {
 			p.stats.IncompletePackages++
@@ -304,8 +309,24 @@ func (p *goTypePass) load(module string, sources []goSource) {
 			p.packages = append(p.packages, pkg)
 			p.index(pkg)
 		}
-		if len(main.files) > 0 && module != "" {
+		if len(main.files) > 0 && importable {
 			p.byPath[path] = main
+		}
+	}
+}
+
+// goImportPath is the import path of a directory: the path of the nearest
+// module and the rest of the way. Without a module nothing can import it.
+func goImportPath(modules map[string]string, dir string) (path string, importable bool) {
+	for at := dir; ; at = pathpkg.Dir(at) {
+		module, found := modules[at]
+		switch {
+		case found && module == "", !found && at == ".":
+			return dir, false
+		case found && at == ".":
+			return pathpkg.Join(module, dir), true
+		case found:
+			return module + strings.TrimPrefix(dir, at), true
 		}
 	}
 }
@@ -363,6 +384,12 @@ func (p *goTypePass) index(pkg *goTypePackage) {
 					if ts, ok := spec.(*ast.TypeSpec); ok {
 						line := p.fset.PositionFor(ts.Pos(), false).Line
 						p.decls[ts.Name.Pos()] = &goDecl{id: goSymbolID(file.rel, ts.Name.Name, line), name: ts.Name.Name, file: file.rel, line: line, test: file.test}
+					}
+					if vs, ok := spec.(*ast.ValueSpec); ok {
+						for _, name := range vs.Names {
+							line := p.fset.PositionFor(name.Pos(), false).Line
+							p.decls[name.Pos()] = &goDecl{id: goSymbolID(file.rel, name.Name, line), name: name.Name, file: file.rel, line: line, test: file.test}
+						}
 					}
 				}
 			}
@@ -466,6 +493,7 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 			fromID := goSymbolID(file.rel, fn.Name.Name, p.fset.PositionFor(fn.Pos(), false).Line)
 			if !p.options.reviewCalls {
 				p.methodValueReferences(file, info, fromID, fn.Name.Name, fn.Body)
+				p.packageValues(file, info, fromID, fn.Name.Name, fn.Body)
 			}
 			for _, site := range goCallSites(fn.Body) {
 				at := p.fset.PositionFor(site.call.Pos(), false)
@@ -496,6 +524,7 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 			for _, value := range init.values {
 				if fromID != "" && !p.options.reviewCalls {
 					p.methodValueReferences(file, info, fromID, fromName, value)
+					p.packageValues(file, info, fromID, fromName, value)
 				}
 				for _, site := range goCallSites(value) {
 					at := p.fset.PositionFor(site.call.Pos(), false)
@@ -510,12 +539,36 @@ func (p *goTypePass) classifyCalls(pkg *goTypePackage, info *types.Info) {
 				}
 			}
 		}
+		if p.options.reviewCalls {
+			continue
+		}
+		// Constants call nothing, and are often made of other constants.
+		for _, decl := range file.file.Decls {
+			group, ok := decl.(*ast.GenDecl)
+			if !ok || group.Tok != token.CONST {
+				continue
+			}
+			var values []ast.Expr
+			for _, spec := range group.Specs {
+				constant := spec.(*ast.ValueSpec)
+				if len(constant.Values) > 0 {
+					values = constant.Values // a bare name repeats the last ones
+				}
+				for i, name := range constant.Names {
+					if name.Name != "_" && i < len(values) {
+						p.packageValues(file, info, goSymbolID(file.rel, name.Name, line(name.Pos())), name.Name, values[i])
+					}
+				}
+			}
+		}
 	}
 }
 
 // methodValueReferences records the module methods root uses as values,
-// such as a callback logger.logf whose receiver is a local variable, which
-// syntax alone cannot attribute.
+// such as a callback logger.logf whose receiver is a local variable, and the
+// functions of other modules in the repository, neither of which syntax alone
+// can attribute. A name of this package on a value of unknown type is
+// recorded without a target: it may be a method.
 func (p *goTypePass) methodValueReferences(file *goTypeFile, info *types.Info, fromID, fromName string, root ast.Node) {
 	seen := map[string]bool{}
 	for _, ref := range goValueReferences(root) {
@@ -523,24 +576,75 @@ func (p *goTypePass) methodValueReferences(file *goTypeFile, info *types.Info, f
 		if !ok {
 			continue
 		}
+		value := goMethodValue{fromID: fromID, fromName: fromName, file: file.rel, line: p.fset.PositionFor(selector.Pos(), false).Line, name: ref.name}
 		selection := info.Selections[selector]
-		if selection == nil || (selection.Kind() != types.MethodVal && selection.Kind() != types.MethodExpr) {
+		if used := info.Uses[selector.Sel]; selection == nil && used == nil {
+			if !token.IsExported(ref.name) && !seen[ref.name] {
+				seen[ref.name] = true
+				p.methodValues = append(p.methodValues, value)
+			}
 			continue
+		} else if fn, ok := used.(*types.Func); ok {
+			signature, _ := fn.Type().(*types.Signature)
+			if signature == nil || signature.Recv() != nil && types.IsInterface(signature.Recv().Type()) {
+				continue // interface method values dispatch dynamically
+			}
+			outcome := p.target(file, fn)
+			if outcome.kind != goTarget || seen[outcome.target] {
+				continue
+			}
+			seen[outcome.target] = true
+			value.target = outcome.target
+			p.methodValues = append(p.methodValues, value)
 		}
-		fn, ok := selection.Obj().(*types.Func)
-		if !ok {
-			continue
-		}
-		if signature, _ := fn.Type().(*types.Signature); signature == nil || signature.Recv() == nil || types.IsInterface(signature.Recv().Type()) {
-			continue // interface method values dispatch dynamically
-		}
-		outcome := p.target(file, fn)
-		if outcome.kind != goTarget || seen[outcome.target] {
-			continue
-		}
-		seen[outcome.target] = true
-		p.methodValues = append(p.methodValues, goMethodValue{fromID: fromID, fromName: fromName, file: file.rel, line: p.fset.PositionFor(selector.Pos(), false).Line, target: outcome.target, name: fn.Name()})
 	}
+}
+
+// packageValues records the package-level variables and constants that root
+// uses. What depends on a changed constant is found through them.
+func (p *goTypePass) packageValues(file *goTypeFile, info *types.Info, fromID, fromName string, root ast.Node) {
+	known := map[string]int{} // position in p.values by target
+	kept := map[*ast.FuncLit]bool{}
+	var inspect func(root ast.Node, stored bool)
+	inspect = func(root ast.Node, stored bool) {
+		ast.Inspect(root, func(node ast.Node) bool {
+			goStoredClosures(node, kept)
+			if closure, ok := node.(*ast.FuncLit); ok && node != root && kept[closure] && !stored {
+				inspect(closure, true)
+				return false
+			}
+			ident, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			obj := info.Uses[ident]
+			switch obj.(type) {
+			case *types.Const, *types.Var:
+			default:
+				return true
+			}
+			if obj.Pkg() == nil || obj.Parent() != obj.Pkg().Scope() {
+				return true
+			}
+			decl := p.decls[obj.Pos()]
+			if decl == nil || decl.id == fromID {
+				return true
+			}
+			at, seen := known[decl.id]
+			if seen && (stored || !p.values[at].stored) {
+				return true
+			}
+			use := goPackageValue{goMethodValue{fromID: fromID, fromName: fromName, file: file.rel, line: p.fset.PositionFor(ident.Pos(), false).Line, target: decl.id, name: decl.name}, stored}
+			if seen {
+				p.values[at] = use
+				return true
+			}
+			known[decl.id] = len(p.values)
+			p.values = append(p.values, use)
+			return true
+		})
+	}
+	inspect(root, false)
 }
 
 // record keeps one outcome per relation. Chained same-name calls that start
@@ -1086,12 +1190,37 @@ func (p *goTypePass) apply(tx *sql.Tx, repo string) error {
 		}
 	}
 	for _, value := range p.methodValues {
+		if value.target == "" {
+			if !existing[scopedID(repo, value.fromID)] {
+				continue
+			}
+			id := scopedID(repo, goReferenceRelationID(value.fromID, value.name, goMethodValueHint))
+			if _, err := tx.ExecContext(p.ctx, insertRelation, id, repo, value.fromName, value.name, "reference", value.file, value.line); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(p.ctx, insertRelationTarget, id, scopedID(repo, value.fromID), value.file, goMethodValueHint); err != nil {
+				return err
+			}
+			continue
+		}
 		if resolved[[2]string{scopedID(repo, value.fromID), scopedID(repo, value.target)}] {
 			continue
 		}
 		id := goReferenceRelationID(value.fromID, value.target, goMethodValueHint)
 		if _, err := insert(scopedID(repo, id), value.fromName, value.name, "reference", value.file, value.line, scopedID(repo, value.fromID), scopedID(repo, value.target), goMethodValueHint); err != nil {
 			return err
+		}
+	}
+	for _, value := range p.values {
+		id := scopedID(repo, goReferenceRelationID(value.fromID, value.target, goPackageValueHint))
+		inserted, err := insert(id, value.fromName, value.name, "reference", value.file, value.line, scopedID(repo, value.fromID), scopedID(repo, value.target), goPackageValueHint)
+		if err != nil {
+			return err
+		}
+		if inserted && value.stored {
+			if _, err := tx.ExecContext(p.ctx, insertStoredCall, id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

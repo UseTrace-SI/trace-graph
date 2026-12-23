@@ -62,8 +62,9 @@ calls this build does not record are skipped automatically.
 
 Each result carries a `confidence` (`high` or `low`) and, for `low`, a
 `reason` (such as an exported method that may satisfy an external interface,
-build variants declared in multiple files of a package, lexical-only call
-resolution, or a partial Go type pass). Only high-confidence candidates are
+a method that an interface of its package declares, a use of the same name
+whose target is unknown, a use in a Go file with a syntax error, build variants declared in multiple files of a
+package, lexical-only call resolution, or a skipped or partial Go type pass). Only high-confidence candidates are
 printed by default; pass `--all` to include low-confidence candidates, and
 `--exclude GLOB` (repeatable) to skip files matching a `path.Match` glob or
 directory prefix.

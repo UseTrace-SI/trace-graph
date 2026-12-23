@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/UseTrace-SI/trace-graph/internal/embed"
@@ -164,8 +165,53 @@ func TestContextSemanticLargeIndexIsBounded(t *testing.T) {
 	if err := json.Unmarshal(out, &got); err != nil || got.Status != "ready" {
 		t.Fatalf("%+v %v %s", got, err, out)
 	}
-	if len(got.Symbols) == 0 || len(got.Symbols) > 5 {
+	// A busy machine can use up the time limit; the answer has to say so.
+	if len(got.Symbols) == 0 && !got.Truncated || len(got.Symbols) > 5 {
 		t.Fatalf("semantic scan returned %d symbols", len(got.Symbols))
+	}
+}
+
+// lateContext runs out after the given number of looks at Err.
+type lateContext struct {
+	context.Context
+	looks atomic.Int64
+}
+
+func (c *lateContext) Err() error {
+	if c.looks.Add(-1) < 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestContextSemanticSaysWhenTimeRanOut(t *testing.T) {
+	root, _ := filepath.EvalSymlinks(t.TempDir())
+	path := filepath.Join(t.TempDir(), "graph.db")
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package p\nfunc Alpha(){}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runContextCLI(t, root, path, "refresh")
+	db, err := openReadIndex(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	partial := 0
+	for looks := range 200 {
+		ctx := &lateContext{Context: t.Context()}
+		ctx.looks.Store(int64(looks))
+		out, err := codeContextFromDB(ctx, db, root, "", "Alpha", 5, true)
+		if err != nil {
+			continue // stopped before the search
+		}
+		if out.Truncated {
+			partial++
+		} else if len(out.Symbols) != 1 {
+			t.Fatalf("after %d looks: %+v", looks, out)
+		}
+	}
+	if partial == 0 {
+		t.Fatal("no search was cut off")
 	}
 }
 

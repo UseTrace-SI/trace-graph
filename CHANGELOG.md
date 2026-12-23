@@ -9,7 +9,65 @@ follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 (`trace`, `trace-brain`, `trace-graph`), so its version always equals the
 bundle's.
 
-## [Unreleased] - next: 0.0.3
+## [Unreleased] - next: 0.0.4
+
+### Added
+
+- **Relevant tests.** `trace-graph tests` and the MCP tool `graph_tests` list
+  the tests that can reach given lines, or everything that changed since a
+  commit, and say what connects each one: calls resolved by types, a SCIP
+  index or an import, a possible implementation of an interface, a file name,
+  or only an equal name. Go, Python, JavaScript and TypeScript tests are
+  recognized. A listed test can reach the code; it has not been run.
+- **Uses of Go variables and constants.** The type pass records which
+  declarations use a package-level variable or constant, so a changed limit
+  leads to the functions and tests that depend on it.
+
+### Changed
+
+- **Analyzers `inventory-v20` and `treesitter-v11`.** JavaScript and TypeScript tests are recognized
+  as globals (Jest, Mocha), with `.each` tables, options and more runners, and
+  Go calls inside a function that is only stored, returned or registered are
+  marked as such. The fixes below change what is stored too. The first refresh
+  analyzes every file again.
+- **`context` lists calls first.** Of the 50 relationships it returns, the
+  references now come last.
+- **Larger comparisons.** `compare`, and with it the pull request check of the
+  Trace CLI, stopped at 100,000 observations for each side. That is less than
+  the Trace CLI's own repository has. The limit is 500,000 now.
+
+### Fixed
+
+- **`context --semantic` out of time.** A search that reached its two-second
+  limit looked like one without matches. The answer now has `truncated: true`.
+- **`inspect dead-code` is certain less often, and right more often.** It gave
+  high confidence to methods that only an interface or a type constraint of
+  their package requires, to methods used through a value whose type comes
+  from a dependency, and to any Go code when the type pass was skipped because
+  the repository has more than 32 MiB of it. These have low confidence now.
+- **Go files with a syntax error.** Such a file gives no calls, so functions
+  used only there were listed as certainly dead while it was being edited. What
+  it names has low confidence now.
+- **Nested Go modules.** Packages of a module below the repository root, or in
+  a repository without a root `go.mod`, import each other by that module's
+  path. Such calls resolve now; before, the functions they call were listed as
+  dead code.
+- **Python imports of other modules.** `import logging` led to a file such as
+  `app/logging.py` when it was the only one of that name. An absolute import
+  resolves only from a directory it can be read from.
+- **Calls on `self` and `this`** in Python, JavaScript, TypeScript and Java were
+  dropped, so `tests` reported no unknown calls for the methods they may
+  reach. They are stored without a target now.
+- **Tests that `tests` missed.** A Go test with an unnamed `*testing.T`
+  parameter was not recognized, and code that runs through a package's `init`
+  or `TestMain` was not connected to its tests.
+- **`tests --base` with a source over 8 MiB** failed. The file is left out, as
+  in the index, and listed under `skipped` when it changed.
+- **`graph_tests` could exceed 64 KiB** for a range with many declarations.
+
+## [0.0.3] - 2026-12-22
+
+Part of the coordinated 0.0.3 bundle.
 
 ### Fixed
 

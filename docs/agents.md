@@ -62,6 +62,10 @@ Whatever instructions you give, these follow from how the index works:
   `freshness` field returned by every MCP tool, then run `trace-graph refresh`
   or call `graph_refresh` when stale or missing (or start the MCP server with
   `--auto-refresh`).
+- **Run the tests that matter.** After a change, `graph_tests` (or
+  `trace-graph tests --base REF`) lists the tests that can reach it and what
+  connects them. It does not run them, and an empty list is not proof that
+  nothing tests the code.
 - **Use IDs for ambiguous names.** `graph_search` returns an `id` for each
   symbol; pass it to `graph_neighbors` and `graph_impact` when a name is not
   unique.
@@ -72,8 +76,9 @@ Whatever instructions you give, these follow from how the index works:
   initializers belong to the variable). `health` shows how many call sites are
   unresolved.
 - **Check `truncated`, and know where it is missing.** `query --json`,
-  `symbols --json`, `impact --json`, `snapshot`, `map --json` and the MCP
-  tools `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
+  `symbols --json`, `impact --json`, `tests --json`, `snapshot`,
+  `map --json` and the MCP tools `graph_search`, `graph_def`,
+  `graph_neighbors`, `graph_impact`, `graph_tests`,
   `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
   `graph_complexity`, `graph_diagram`, `graph_query` and `graph_map` say
   when a result was cut. `context` and `graph_context`

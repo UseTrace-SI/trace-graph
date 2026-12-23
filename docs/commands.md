@@ -260,6 +260,103 @@ The JSON report has `repo`, `indexed_at`, `symbol`, `direction`, `depth`,
 `line` and `signature`, so callers and callees have the same shape in either
 direction.
 
+### tests
+
+```text
+trace-graph tests FILE:LINE[-LINE]... [--rev REF] [--depth N] [--json]
+trace-graph tests --base REF [--rev REF] [--depth N] [--json]
+```
+
+Lists the tests that can reach some code, and why each one was selected. Name
+the code by its lines, or use `--base` for everything that changed since a
+commit.
+
+```console
+$ trace-graph tests internal/graph/changed_lines.go:47
+Tests that can reach the changed code, from the index:
+
+internal/graph/changed_lines.go:40  RevisionPair.changedLines  (5 callers)
+  typed    internal/graph/changed_lines_test.go:10  TestChangedLines
+           calls it
+  typed    internal/graph/relevant_tests_test.go:101  TestRelevantGoTests
+           reaches it through testsFor, then RevisionPair.TestsForChange
+```
+
+(Output shortened.)
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--base REF` | none | Find the tests for every declaration that changed between this commit and `--rev`. |
+| `--rev REF` | the index; `HEAD` with `--base` | Read this commit instead of the index. |
+| `--depth N` | `5` | How many calls away a test may be, 1–10. |
+| `--json` | off | Protocol-1 report. |
+
+**A listed test can reach the code. Whether it ran, and which lines it ran, is
+not known here.** Only a test report says the first and a coverage report the
+second. The Trace CLI compares this list with test reports; see `trace verify`.
+
+With `--base` or `--rev` the answer comes from committed files. Nothing is
+written, neither to the checkout nor to the index. Otherwise it comes from
+the index, and a file that changed since it was indexed is refused, because
+its line numbers would point at other code.
+
+How it works:
+
+1. The changed lines are matched with the declarations around them, in both
+   versions of the file. Comment and layout changes and declarations that
+   only moved are left out. A decorator or attribute belongs to its
+   declaration.
+2. Callers are followed up to `--depth` calls away, along the relationships
+   the index holds. A chain is as good as its weakest link, and that is the
+   `evidence` of the test at its end.
+3. A Go constant or package variable is followed to the functions that use
+   it. Code outside every declaration has no users: the test files that load
+   it are listed instead, as whole files. They are listed for a constant or
+   variable too, as a weaker answer than a test that uses it.
+4. Go code that a package's `init` or `TestMain` leads to runs before every
+   test of that package, so its test files are added as whole files. A test of
+   another package that imports this one runs the `init` too, and is not
+   listed.
+5. Test files that import a declaration without a known call, and those named
+   after its file, are added as whole files too.
+
+| Evidence | What connects the test and the code |
+| --- | --- |
+| `typed` | calls resolved by the Go type checker |
+| `scip` | references from an imported SCIP index |
+| `import` | a call through an import statement to one declaration |
+| `lexical` | a call of the only declaration the name can mean |
+| `dynamic` | a possibility: an implementation an interface call may reach, or a function that something stores, returns or registers without running it |
+| `naming` | only the names of the two files |
+| `unknown` | only an equal name; listed when there is nothing better, at most five |
+
+What counts as a test is described in
+[languages](languages.md#tests). The JSON report has:
+
+- `base_commit` and `head_commit`, or `indexed_at` and `freshness`;
+- `changed`: each declaration with `changed_lines` (for lines that were only
+  removed, the line before them), its `callers` outside tests, what it `uses`,
+  its `tests` (`evidence`, `direct`, `distance`, `named`, `via` and `how` in
+  words), `unknown_calls` of its name whose target is not known (calls on
+  `self` or `this` are among them; calls on other expressions, such as
+  `a.b.c()`, are not recorded outside Go), and `more`
+  when callers beyond the depth were not followed. `call_targets` is `none`
+  for a language whose calls are not read: an empty list says nothing there.
+  `declaration_only` marks a type without code of its own, such as a Go struct
+  or a TypeScript interface, which no test can run;
+- `tests`: what a runner needs to find each one: `file`, `line`, `name`,
+  `runner`, and `package`, `class` or `titles`. `scope` is `test`, `suite` or
+  `file`;
+- `removed` declarations; `changed_tests`, described like `tests`, with scope
+  `helper` for other code of a test file; and `skipped` files with a reason
+  (`unsupported_language`, `excluded`, `binary`, or `limit` for a source over
+  8 MiB and for declarations beyond the limit below);
+- `truncated`, when a declaration has more tests than are listed (50; see its
+  `test_count`).
+
+At most 400 changed declarations are answered for at once. The command has a
+two-minute deadline.
+
 ### context
 
 ```text
@@ -288,6 +385,8 @@ plus up to 500 symbols in files whose path contains a query word, within
 `--path` when given. Embeddings are local hashed word projections of a
 symbol's split name, signature and file path. They are not a learned model,
 and nothing is sent anywhere.
+When the deadline ends the search early, the answer holds the best matches
+found so far, possibly none, and `"truncated": true`.
 
 ### map
 
@@ -369,8 +468,10 @@ of importable packages (outside `main` and `internal/`), cgo exports,
 
 Each result has a `confidence` (`high` when the index resolves every way the
 symbol could be used, `low` otherwise — such as exported methods that may
-satisfy external interfaces, build variants, lexical-only languages, or a
-partial Go type pass) and, for low confidence, a `reason`. Only
+satisfy external interfaces, methods that an interface of the same package
+declares, a call or method value of the same name without a known target,
+build variants, lexical-only languages, exported functions of a module whose
+imports may be unresolved, or a skipped or partial Go type pass) and, for low confidence, a `reason`. Only
 high-confidence results are listed unless `--all` is given; the count left out
 is printed and reported as `low_confidence_omitted`. `--exclude` skips a file
 by `path.Match` glob or directory prefix and may be repeated (invalid glob
@@ -493,7 +594,7 @@ One JSON object describing the index:
 | `call_resolution` | Call sites by resolution: `typed`, `lexical`, `scip`, `dynamic`, `unresolved`. |
 | `relations` | Relationships by kind: `call`, `import`, `route`, `implements`, `extends`, `dispatch`. |
 | `files_with_warnings`, `file_warnings` | Count, and up to 20 entries, of files whose analysis was incomplete. |
-| `go_types` | Record of the Go type pass: `status`, `packages`, `incomplete_packages`, `files`, `skipped_files`, `type_errors`, `typed_calls`, `dynamic_calls`, `implements`, `dispatch`, `dispatch_skipped`. |
+| `go_types` | Record of the Go type pass: `status`, `packages`, `incomplete_packages`, `files`, `skipped_files`, `type_errors`, `typed_calls`, `dynamic_calls`, `implements`, `dispatch`, `dispatch_skipped`, and `modules`: the module path of each directory with a `go.mod`, empty when imports of it cannot be resolved. |
 | `analysis` | The analyzer description that `capabilities` prints. |
 
 A high `unresolved_calls` count is normal: calls into the standard library
@@ -592,7 +693,7 @@ trace-graph --repo /path/to/repo mcp [--auto-refresh]
 
 Serves the code map of `--repo` to an MCP client over stdin/stdout. Read-only
 lookup tools: `graph_search`, `graph_def`, `graph_neighbors`, `graph_impact`,
-`graph_context`, `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
+`graph_tests`, `graph_context`, `graph_cochange`, `graph_dead_code`, `graph_boundaries`,
 `graph_complexity`, `graph_diagram`, `graph_query` and `graph_map`. Every tool
 result carries `freshness`; `graph_refresh` updates or creates the index
 incrementally (1–60s budget), and `--auto-refresh` refreshes a stale or
@@ -626,7 +727,7 @@ trace-graph capabilities [--json]
 ```
 
 JSON description of the analyzer compiled into this executable: `version`,
-`analyzer` (`inventory-v18` or `treesitter-v10`), `analyzer_versions`,
+`analyzer` (`inventory-v20` or `treesitter-v11`), `analyzer_versions`,
 `languages`, `relationships` and at most eight `limitations`. The output is
 JSON with or without `--json`.
 

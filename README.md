@@ -89,7 +89,7 @@ CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
 This needs a C compiler, because the Tree-sitter grammars are C. The two
 builds are different analyzers, not a superset of each other:
 
-| | Default build (`inventory-v18`) | `-tags treesitter` (`treesitter-v10`) |
+| | Default build (`inventory-v20`) | `-tags treesitter` (`treesitter-v11`) |
 | --- | --- | --- |
 | Toolchain | pure Go | cgo and a C compiler |
 | Languages | 34 (see below) | Go, Python, JavaScript, TypeScript, Rust, Java, C, C++, Ruby |
@@ -112,6 +112,7 @@ trace-graph def AnalyzeRepo                      # definitions with signatures
 trace-graph neighbors AnalyzeRepoReport          # definitions and direct callers
 trace-graph impact AnalyzeRepoReport --depth 2   # transitive callers
 trace-graph impact Execute --direction callees --paths
+trace-graph tests --base main                    # tests that can reach a change, and why
 trace-graph query --where kind=method --limit 5  # exact field filters
 trace-graph map --tokens 512                     # token-budgeted repository map
 trace-graph status                               # check index freshness
@@ -217,7 +218,7 @@ Every command and flag is in the [command reference](docs/commands.md).
 
 ## MCP server
 
-`trace-graph mcp` serves the index of one repository over stdin/stdout. The 12
+`trace-graph mcp` serves the index of one repository over stdin/stdout. The 13
 lookup tools are read-only and bounded, and every result reports index
 `freshness`; `graph_refresh` updates or creates the index incrementally on
 demand, and `--auto-refresh` refreshes a stale or missing index automatically
@@ -229,6 +230,7 @@ before lookups.
 | `graph_def` | definitions of an exact symbol name |
 | `graph_neighbors` | definitions and direct callers |
 | `graph_impact` | transitive callers or callees |
+| `graph_tests` | tests that can reach the code at a line, and why |
 | `graph_context` | symbols plus the relationships touching them |
 | `graph_cochange` | files that change together in Git history |
 | `graph_dead_code` | uncalled functions and methods with confidence and exclusions |

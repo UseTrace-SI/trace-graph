@@ -35,6 +35,7 @@ type observation struct {
 	receiver string
 	// Relations.
 	fromID, fromName, toName, relationKind, hint string
+	stored                                       bool
 }
 
 // fileBatch collects the observations of one source file. Parsers never touch
@@ -230,6 +231,7 @@ const (
 	insertSymbolReceiver = "INSERT INTO symbol_receivers(symbol_id,receiver) VALUES(?,?) ON CONFLICT(symbol_id) DO UPDATE SET receiver=excluded.receiver"
 	insertRelation       = "INSERT INTO relations(id,repo,from_symbol,to_symbol,kind,file,line) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
 	insertRelationTarget = "INSERT INTO relation_targets(relation_id,from_id,namespace,hint) VALUES(?,?,?,?) ON CONFLICT(relation_id) DO NOTHING"
+	insertStoredCall     = "INSERT INTO stored_calls(relation_id) VALUES(?) ON CONFLICT(relation_id) DO NOTHING"
 )
 
 // write is the single counted write path. Symbol metadata rows share the
@@ -287,6 +289,9 @@ func (w *indexWriter) flush(repo string, b *fileBatch) error {
 			}
 			w.write(insertRelation, id, repo, o.fromName, o.toName, o.relationKind, b.rel, o.line)
 			w.write(insertRelationTarget, id, from, o.namespace, o.hint)
+			if o.stored {
+				w.write(insertStoredCall, id)
+			}
 		}
 		if w.err != nil {
 			return w.err

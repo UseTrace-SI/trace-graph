@@ -120,6 +120,10 @@ Notes:
 
 - Use short imperative subjects with a conventional prefix: `feat:`, `fix:`,
   `docs:`, `test:`, `ci:`, `build:`.
+- Turn on the Git hooks once per clone with `git config core.hooksPath .githooks`.
+  They check formatting and private keys before a commit, and lint before a
+  push. AI tools are not credited as co-authors: the hooks remove such lines
+  and CI refuses them.
 - Keep a pull request to one topic, and say what you ran.
 - Do not commit binaries, databases or generated reports.
 

@@ -689,15 +689,10 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 	if err != nil {
 		return report, err
 	}
-	// A partial Go type pass leaves some calls with syntax evidence only.
-	goTypesComplete := true
-	var complete int
-	if err := db.QueryRowContext(ctx, "SELECT complete FROM repo_resolution WHERE repo=?", repo).Scan(&complete); err == nil {
-		goTypesComplete = complete == 1
-	} else if err != sql.ErrNoRows {
+	goTypes, err := loadGoEvidence(ctx, db, repo)
+	if err != nil {
 		return report, err
 	}
-
 	symRows, err := db.QueryContext(ctx, "SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(sc.end_line,0),substr(COALESCE(s.signature,''),1,2048),COALESCE(scope.namespace,''),COALESCE(receiver.receiver,'') FROM symbols s LEFT JOIN symbol_content sc ON sc.symbol_id=s.id LEFT JOIN symbol_scopes scope ON scope.symbol_id=s.id LEFT JOIN symbol_receivers receiver ON receiver.symbol_id=s.id WHERE s.repo=? AND s.kind IN ('func','method') ORDER BY s.file,s.line,s.id", repo)
 	if err != nil {
 		return report, err
@@ -729,12 +724,19 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 		return report, err
 	}
 	for _, c := range candidates {
-		confidence, reason, listed := deadCodeConfidence(c.codeSymbol, c.namespace, goTypesComplete)
+		confidence, reason, listed := deadCodeConfidence(c.codeSymbol, c.namespace, goTypes)
 		if !listed {
 			continue
 		}
 		if confidence == "high" && declarations[c.key] > 1 {
 			confidence, reason = "low", "declared in several files of its package (build variants), so calls resolve to none of them"
+		}
+		if confidence == "high" {
+			if use := goTypes.uses[goPackageName{path.Dir(c.File), c.Kind, c.Name}]; use != "" {
+				confidence, reason = "low", use
+			} else if goTypes.unparsedUse(c.codeSymbol) {
+				confidence, reason = "low", "a Go file with a syntax error names it, so its calls are not known"
+			}
 		}
 		if confidence == "low" && !all {
 			report.LowConfidenceOmitted++
@@ -748,9 +750,102 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 	return report, nil
 }
 
+// goEvidence is what the index could not find out about uses of Go code.
+type goEvidence struct {
+	// partial says why the type pass did not see every package.
+	partial string
+	skipped int               // Go files outside the pass, such as other platforms'
+	modules map[string]string // see graph's go.mod handling: "" does not resolve
+	// uses are the names of a package that may be used in a way that has no
+	// known target, with the reason.
+	uses map[goPackageName]string
+	// unparsed are the names used in files with a syntax error: by directory,
+	// and in any directory under "".
+	unparsed map[goPackageName]bool
+}
+
+// unparsedUse reports whether a file with a syntax error may use a function
+// or method: one of its package, or any file if it is exported.
+func (e goEvidence) unparsedUse(s codeSymbol) bool {
+	return e.unparsed[goPackageName{dir: path.Dir(s.File), name: s.Name}] ||
+		token.IsExported(s.Name) && e.unparsed[goPackageName{name: s.Name}]
+}
+
+type goPackageName struct{ dir, kind, name string }
+
+func loadGoEvidence(ctx context.Context, db *sql.DB, repo string) (goEvidence, error) {
+	evidence := goEvidence{uses: map[goPackageName]string{}, unparsed: map[goPackageName]bool{}}
+	var complete int
+	var detail string
+	switch err := db.QueryRowContext(ctx, "SELECT complete,detail FROM repo_resolution WHERE repo=?", repo).Scan(&complete, &detail); err {
+	case nil:
+		var stats struct {
+			Status  string            `json:"status"`
+			Skipped int               `json:"skipped_files"`
+			Modules map[string]string `json:"modules"`
+		}
+		if err := json.Unmarshal([]byte(detail), &stats); err != nil {
+			return evidence, fmt.Errorf("reading the Go type pass record: %w", err)
+		}
+		evidence.skipped, evidence.modules = stats.Skipped, stats.Modules
+		// A skipped pass is recorded as complete: repeating it changes nothing.
+		if stats.Status == "skipped" {
+			evidence.partial = "Go type checking was skipped for this index"
+		} else if complete != 1 {
+			evidence.partial = "Go type checking was partial for this index"
+		}
+	case sql.ErrNoRows:
+	default:
+		return evidence, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT DISTINCT r.file,r.to_symbol,r.kind,t.hint FROM relation_targets t JOIN relations r ON r.id=t.relation_id
+		WHERE r.repo=? AND r.kind IN ('call','reference') AND t.to_id IS NULL AND t.resolution='unresolved' AND r.file LIKE '%.go'`, repo)
+	if err != nil {
+		return evidence, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var file, name, kind, hint string
+		if err := rows.Scan(&file, &name, &kind, &hint); err != nil {
+			return evidence, err
+		}
+		if hint == graph.GoUnparsedHint {
+			evidence.unparsed[goPackageName{dir: path.Dir(file), name: name}] = true
+			evidence.unparsed[goPackageName{name: name}] = true
+			continue
+		}
+		key, reason := goPackageName{path.Dir(file), "method", name}, "a "+kind+" of this name in its package has no known target"
+		switch hint {
+		case graph.GoInterfaceMethodHint:
+			reason = "an interface of its package declares this method"
+		case "identifier":
+			key.kind = "func"
+		}
+		if evidence.uses[key] == "" || hint == graph.GoInterfaceMethodHint {
+			evidence.uses[key] = reason
+		}
+	}
+	return evidence, rows.Err()
+}
+
+// importGap says why imports of a Go file's package may not have resolved.
+func (e goEvidence) importGap(file string) string {
+	for dir := path.Dir(file); ; dir = path.Dir(dir) {
+		module, found := e.modules[dir]
+		switch {
+		case found && module == "", !found && dir == ".":
+			return "no unique module path is known for its package, so imports of it are not resolved"
+		case found && dir != "." && e.skipped > 0:
+			return "Go files left out of type checking may use it: imports of a nested module are resolved by types only"
+		case found:
+			return ""
+		}
+	}
+}
+
 // deadCodeConfidence classifies an uncalled function or method; listed is
 // false for symbols the index cannot judge at all and for public API.
-func deadCodeConfidence(s codeSymbol, namespace string, goTypesComplete bool) (confidence, reason string, listed bool) {
+func deadCodeConfidence(s codeSymbol, namespace string, goTypes goEvidence) (confidence, reason string, listed bool) {
 	lang, ok := graph.FileLanguage(s.File)
 	if !ok || !lang.Calls {
 		return "", "", false // calls of this language are not recorded
@@ -772,8 +867,12 @@ func deadCodeConfidence(s codeSymbol, namespace string, goTypesComplete bool) (c
 		return "", "", false // public API of an importable package
 	case exported && s.Kind == "method":
 		return "low", "an exported method may satisfy an interface outside the module or be called by reflection", true
-	case !goTypesComplete:
-		return "low", "Go type checking was partial for this index", true
+	case goTypes.partial != "":
+		return "low", goTypes.partial, true
+	case exported && pkg != "main":
+		if gap := goTypes.importGap(s.File); gap != "" {
+			return "low", gap, true
+		}
 	}
 	return "high", "", true
 }

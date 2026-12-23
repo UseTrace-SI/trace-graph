@@ -3,7 +3,7 @@
 `trace-graph mcp` serves the code map of one repository to a
 [Model Context Protocol](https://modelcontextprotocol.io) client over
 stdin/stdout. It gives an agent structured lookups (search, definitions,
-callers, impact, context, co-change, dead code, boundaries, complexity,
+callers, impact, relevant tests, context, co-change, dead code, boundaries, complexity,
 diagrams, ad hoc queries and a token-budgeted repository map) without
 shelling out.
 
@@ -13,7 +13,7 @@ trace-graph --repo /path/to/repo mcp
 
 ## What to expect
 
-- **Read-only lookups, explicit refresh.** The 12 lookup tools are annotated
+- **Read-only lookups, explicit refresh.** The 13 lookup tools are annotated
   read-only and idempotent, and none reaches outside the repository's index
   and Git history. By default they open the last committed index generation
   without modifying it. The `graph_refresh` tool (annotated non-read-only,
@@ -23,7 +23,7 @@ trace-graph --repo /path/to/repo mcp
 - **Repository-scoped.** The server answers for `--repo` only. Symbol IDs are
   returned in the short `<file>:<name>:<line>` form.
 - **Bounded.** Each call has a two-second deadline (ten seconds for
-  `graph_cochange`) and returns at most 64 KiB of structured JSON. Beyond
+  `graph_cochange` and `graph_tests`) and returns at most 64 KiB of structured JSON. Beyond
   that, trailing entries are dropped and the result carries
   `truncated: true`. Every list tool except `graph_context` also sets
   `truncated` when its own `limit` cut the list; `graph_context` does not
@@ -87,6 +87,7 @@ The server identifies itself as `trace-graph` with the binary's version.
 | `graph_def` | `name` (required, exact), `limit` 1–50 (20) | definitions with signatures, as [`def`](commands.md#def) |
 | `graph_neighbors` | `symbol` (required; name or ID), `limit` 1–50 (20), applied to definitions and callers separately | definitions and direct callers, as [`neighbors`](commands.md#neighbors) |
 | `graph_impact` | `symbol` (required; name or ID), `direction` (`callers`, `callees` or `both`), `depth` 1–20 (3), `limit` 1–200 (50), `include_dispatch` | transitive report, as [`impact --json`](commands.md#impact) |
+| `graph_tests` | `file` and `lines` (required; `42`, `40-58` or several separated by commas), `depth` 1–10 (5), `limit` 1–50 (20) for each declaration | tests that can reach the code and why, as [`tests --json`](commands.md#tests) |
 | `graph_context` | `query`, `path`, `limit` 1–50 (20), `semantic` | protocol-1 context, as [`context`](commands.md#context) |
 | `graph_cochange` | `max_count` 1–1000 (200), `limit` 1–50 (20) | co-changing file pairs, as [`cochange`](commands.md#cochange) |
 | `graph_dead_code` | `include_low_confidence`, `exclude` (up to 16 globs), `limit` 1–200 (50) | dead code candidates with confidence, as [`inspect dead-code`](commands.md#inspect-dead-code) |
@@ -141,6 +142,13 @@ A caller carries the caller's declaration (`id`, `file`, `name`, `kind`,
 `graph_impact` returns `repo`, `symbol`, `direction`, `depth`,
 `include_dispatch`, `indexed_at`, `nodes` (symbols with `distance` and
 `via`), `truncated`, `deadline_exceeded` and `analysis`.
+
+`graph_tests` returns the report of [`tests --json`](commands.md#tests) with
+at most `limit` tests for each declaration. To stay within 64 KiB it lists
+fewer tests, then fewer declarations: the lines of those left out are in
+`skipped` with the reason `limit`, and `truncated` is set. A listed test can
+reach the code; it has not been run. A file that changed since it was indexed
+is an error that asks for `graph_refresh`.
 
 `graph_context` returns `protocol`, `repo`, `status`, `indexed_at`,
 `symbols`, `relations` and `analysis`;

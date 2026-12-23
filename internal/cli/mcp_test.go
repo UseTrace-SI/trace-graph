@@ -111,7 +111,7 @@ func TestMCPToolsAreReadOnlyAndAnswerFromTheIndex(t *testing.T) {
 		}
 	}
 	sort.Strings(names)
-	if got := strings.Join(names, ","); got != "graph_boundaries,graph_cochange,graph_complexity,graph_context,graph_dead_code,graph_def,graph_diagram,graph_impact,graph_map,graph_neighbors,graph_query,graph_refresh,graph_search" {
+	if got := strings.Join(names, ","); got != "graph_boundaries,graph_cochange,graph_complexity,graph_context,graph_dead_code,graph_def,graph_diagram,graph_impact,graph_map,graph_neighbors,graph_query,graph_refresh,graph_search,graph_tests" {
 		t.Fatalf("tools: %s", got)
 	}
 

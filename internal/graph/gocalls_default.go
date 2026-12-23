@@ -4,6 +4,8 @@ package graph
 
 import (
 	"go/ast"
+	"go/parser"
+	"go/scanner"
 	"go/token"
 	"strconv"
 	"strings"
@@ -17,6 +19,9 @@ type goCallSite struct {
 	call   *ast.CallExpr
 	fun    ast.Expr // *ast.Ident or *ast.SelectorExpr naming the callee
 	callee string
+	// stored is set for a call inside a closure that the function only keeps
+	// for later: something else decides whether it ever runs.
+	stored bool
 }
 
 // goCallee strips parentheses and explicit instantiation (F[int],
@@ -50,17 +55,111 @@ func goCallee(expr ast.Expr) (ast.Expr, string) {
 // functions called only from closures without callers.
 func goCallSites(body ast.Node) []goCallSite {
 	var sites []goCallSite
-	ast.Inspect(body, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok {
+	kept := map[*ast.FuncLit]bool{}
+	var inspect func(root ast.Node, stored bool)
+	inspect = func(root ast.Node, stored bool) {
+		ast.Inspect(root, func(node ast.Node) bool {
+			goStoredClosures(node, kept)
+			if closure, ok := node.(*ast.FuncLit); ok && node != root && kept[closure] && !stored {
+				inspect(closure, true)
+				return false
+			}
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if fun, name := goCallee(call.Fun); fun != nil {
+				sites = append(sites, goCallSite{call: call, fun: fun, callee: name, stored: stored})
+			}
 			return true
-		}
-		if fun, name := goCallee(call.Fun); fun != nil {
-			sites = append(sites, goCallSite{call: call, fun: fun, callee: name})
-		}
+		})
+	}
+	inspect(body, false)
+	return sites
+}
+
+// storedCall marks the call recorded last as one inside a closure that its
+// function only keeps for later.
+func (b *fileBatch) storedCall() {
+	if n := len(b.rows); b.err == nil && n > 0 && b.rows[n-1].kind == observeRelation {
+		b.rows[n-1].stored = true
+	}
+}
+
+// storedFunctionLines lists the bodies of the closures in a Go file that
+// something only hands on. Other languages keep their functions by name.
+func storedFunctionLines(file string, source []byte) []LineRange {
+	if !strings.HasSuffix(file, ".go") {
+		return nil
+	}
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+	if parsed == nil || err != nil {
+		return nil
+	}
+	kept := map[*ast.FuncLit]bool{}
+	ast.Inspect(parsed, func(node ast.Node) bool {
+		goStoredClosures(node, kept)
 		return true
 	})
-	return sites
+	var out []LineRange
+	line := func(pos token.Pos) int { return fset.PositionFor(pos, false).Line }
+	for closure := range kept {
+		first, last := line(closure.Body.Lbrace), line(closure.Body.Rbrace)
+		if last-first > 1 {
+			first, last = first+1, last-1 // the braces' lines belong to the code around it
+		}
+		out = append(out, LineRange{first, last})
+	}
+	return out
+}
+
+// goStoredClosures notes the closures that a node keeps instead of running:
+// in a struct, slice or map, in a field or element, as a result, or as an
+// HTTP handler. A closure passed to any other call counts as run by it.
+func goStoredClosures(node ast.Node, kept map[*ast.FuncLit]bool) {
+	keep := func(expr ast.Expr) {
+		for {
+			paren, ok := expr.(*ast.ParenExpr)
+			if !ok {
+				break
+			}
+			expr = paren.X
+		}
+		if closure, ok := expr.(*ast.FuncLit); ok {
+			kept[closure] = true
+		}
+	}
+	switch x := node.(type) {
+	case *ast.CompositeLit:
+		for _, element := range x.Elts {
+			if pair, ok := element.(*ast.KeyValueExpr); ok {
+				element = pair.Value
+			}
+			keep(element)
+		}
+	case *ast.ReturnStmt:
+		for _, result := range x.Results {
+			keep(result)
+		}
+	case *ast.AssignStmt:
+		if len(x.Lhs) == len(x.Rhs) {
+			for i, target := range x.Lhs {
+				if _, local := target.(*ast.Ident); !local {
+					keep(x.Rhs[i])
+				}
+			}
+		}
+	case *ast.CallExpr:
+		fun, name := goCallee(x.Fun)
+		if fun == nil || len(x.Args) == 0 {
+			return
+		}
+		_, _, _, route := goRoute(goCallSite{call: x, fun: fun, callee: name})
+		if route || name == "HandlerFunc" || name == "HandleFunc" {
+			keep(x.Args[len(x.Args)-1])
+		}
+	}
 }
 
 var goRouteVerbs = map[string]string{
@@ -269,6 +368,71 @@ func goReferenceRelationID(base, name, hint string) string {
 type goDirective struct {
 	name string
 	pos  token.Pos
+}
+
+// goInterfaceMethods lists the unexported methods that the file's interfaces
+// declare, unnamed ones and type constraints included. Exported methods can
+// satisfy interfaces of other modules, so their names say nothing.
+func goInterfaceMethods(file *ast.File) []*ast.Ident {
+	var names []*ast.Ident
+	seen := map[string]bool{}
+	ast.Inspect(file, func(node ast.Node) bool {
+		if declared, ok := node.(*ast.InterfaceType); ok {
+			for _, method := range declared.Methods.List {
+				for _, name := range method.Names {
+					if !name.IsExported() && name.Name != "_" && !seen[name.Name] {
+						seen[name.Name] = true
+						names = append(names, name)
+					}
+				}
+			}
+		}
+		return true
+	})
+	return names
+}
+
+type goUnparsedName struct {
+	name string
+	line int
+}
+
+// goUnparsedNames lists the names in a Go file that does not parse, each once
+// and without those that only declare a function or method.
+func goUnparsedNames(src []byte) []goUnparsedName {
+	fset := token.NewFileSet()
+	file := fset.AddFile("", -1, len(src))
+	var scan scanner.Scanner
+	scan.Init(file, src, func(token.Position, string) {}, 0)
+	var names []goUnparsedName
+	seen := map[string]bool{}
+	// declares is true where the name of a declared function can follow:
+	// after "func" and after the receiver behind it.
+	declares, receiver, depth := false, false, 0
+	for {
+		pos, tok, lit := scan.Scan()
+		switch {
+		case tok == token.EOF:
+			return names
+		case tok == token.FUNC:
+			declares, receiver, depth = true, false, 0
+			continue
+		case declares && tok == token.LPAREN:
+			declares, receiver, depth = false, true, 1
+			continue
+		case receiver && tok == token.LPAREN:
+			depth++
+		case receiver && tok == token.RPAREN:
+			if depth--; depth == 0 {
+				declares, receiver = true, false
+				continue
+			}
+		case tok == token.IDENT && !declares && lit != "_" && !seen[lit]:
+			seen[lit] = true
+			names = append(names, goUnparsedName{lit, file.PositionFor(pos, false).Line})
+		}
+		declares = false
+	}
 }
 
 func goDirectiveNames(file *ast.File) []goDirective {

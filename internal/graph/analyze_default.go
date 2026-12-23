@@ -95,7 +95,7 @@ var symbolPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^\s*\(?defn-?\s+([A-Za-z_][A-Za-z0-9_-]*)`),
 }
 
-const analyzerVersion = "inventory-v18"
+const analyzerVersion = "inventory-v20"
 
 func supportedFile(ext string) bool { _, ok := langExts[ext]; return ok }
 
@@ -110,6 +110,12 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.ParseComments)
 	if err != nil {
+		if !out.strict {
+			base := goBlankInitializer(rel)
+			for _, use := range goUnparsedNames(src) {
+				out.relation(goReferenceRelationID(base, use.name, GoUnparsedHint), "", "(file with a syntax error)", use.name, "reference", use.line, GoUnparsedHint)
+			}
+		}
 		return analyzeRegexFile(repo, rel, string(src), out)
 	}
 	out.namespace = pathpkg.Dir(rel) + "|" + file.Name.Name
@@ -223,6 +229,9 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 			for _, site := range goCallSites(d.Body) {
 				at := position(site.call.Pos())
 				out.call(id, d.Name.Name, site.callee, at.Line, at.Column, hintFor(site.fun))
+				if site.stored {
+					out.storedCall()
+				}
 				if method, path, handler, ok := goRoute(site); ok {
 					// The handler reference resolves like a call of it.
 					out.relation(goRouteRelationID(id, at.Line, at.Column), id, method+" "+path, goHandlerName(handler), "route", at.Line, hintFor(handler))
@@ -260,6 +269,9 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 			for _, site := range goCallSites(value) {
 				at := position(site.call.Pos())
 				out.relation(goRelationID(base, site.callee, at.Line, at.Column), fromID, fromName, site.callee, "call", at.Line, hintFor(site.fun))
+				if site.stored {
+					out.storedCall()
+				}
 			}
 			reference(base, fromID, fromName, value)
 		}
@@ -272,6 +284,9 @@ func analyzeFile(repo, rel, path string, src []byte, out *fileBatch) (int, error
 				referenced[id] = true
 				out.relation(id, "", "(directive)", directive.name, "reference", line(directive.pos), "identifier")
 			}
+		}
+		for _, method := range goInterfaceMethods(file) {
+			out.relation(goReferenceRelationID(base, method.Name, GoInterfaceMethodHint), "", "(interface)", method.Name, "reference", line(method.Pos()), GoInterfaceMethodHint)
 		}
 	}
 	return n, nil

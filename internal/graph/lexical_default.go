@@ -26,6 +26,7 @@ type lexDecl struct {
 	bodyStart, bodyEnd    int // body byte range; bodyStart < 0 when bodyless
 	callable, scope       bool
 	static                bool // statically bound member
+	skipped               bool // a test that does not run
 	exported              bool // JavaScript/TypeScript module export
 	supers                []lexSuper
 	locals                map[string]bool
@@ -125,6 +126,9 @@ func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error
 	hashText := maskSource(lang, src, true)
 	for _, d := range decls {
 		d.id = goSymbolID(rel, d.name, d.line)
+		if d.skipped {
+			continue
+		}
 		out.namespace = lexNamespace(rel, d.container, d.static, d.exported)
 		out.symbol(d.id, d.name, d.kind, d.line, d.signature)
 		out.content(d.id, lexContent(s, hashText, d), d.endLine)
@@ -770,8 +774,8 @@ var lexCallPatterns = map[string]*regexp.Regexp{
 }
 
 // lexCalls attributes call sites to the innermost enclosing callable. Member
-// calls on expressions (a.b.c(), f().g()), constructor calls and calls on
-// this/self are not observed: their targets are dynamic.
+// calls on expressions (a.b.c(), f().g()) and constructor calls are not
+// observed. Calls on this/self are, without a target: a subclass decides it.
 func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 	var callables []*lexDecl
 	for _, d := range decls {
@@ -801,7 +805,7 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 		if m[2] >= 0 {
 			qualifier = strings.TrimSuffix(s.mask[m[2]:m[3]], "::")
 		}
-		if lexKeywords[lang][name] || qualifier == "this" || qualifier == "self" || qualifier == "cls" || qualifier == "super" {
+		if lexKeywords[lang][name] {
 			continue
 		}
 		if prefix := strings.TrimRight(s.mask[max(0, start-9):start], " \t"); strings.HasSuffix(prefix, "new") || strings.HasSuffix(prefix, "def") || strings.HasSuffix(prefix, "fn") || strings.HasSuffix(prefix, "function") || strings.HasSuffix(prefix, "class") {
@@ -812,7 +816,7 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 			continue
 		}
 		from := chain[len(chain)-1]
-		if start < from.paramStart && name == from.name {
+		if from.skipped || (start < from.paramStart && name == from.name) {
 			continue
 		}
 		if line, _ := s.position(start); line == from.line && name == from.name {
@@ -830,6 +834,10 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 			hint = "lexlocal"
 		}
 		if insideRanges(modules, start) && !strings.HasPrefix(qualifier, "crate") {
+			hint = "lexlocal"
+		}
+		switch qualifier {
+		case "this", "self", "cls", "super":
 			hint = "lexlocal"
 		}
 		calls = append(calls, lexCall{offset: start, from: from, name: name, hint: hint})
