@@ -753,9 +753,10 @@ func deadCode(ctx context.Context, db *sql.DB, repo string, all bool, exclude []
 // goEvidence is what the index could not find out about uses of Go code.
 type goEvidence struct {
 	// partial says why the type pass did not see every package.
-	partial string
-	skipped int               // Go files outside the pass, such as other platforms'
-	modules map[string]string // see graph's go.mod handling: "" does not resolve
+	partial   string
+	workspace bool
+	skipped   int               // Go files outside the pass, such as other platforms'
+	modules   map[string]string // see graph's go.mod handling: "" does not resolve
 	// uses are the names of a package that may be used in a way that has no
 	// known target, with the reason.
 	uses map[goPackageName]string
@@ -780,13 +781,15 @@ func loadGoEvidence(ctx context.Context, db *sql.DB, repo string) (goEvidence, e
 	switch err := db.QueryRowContext(ctx, "SELECT complete,detail FROM repo_resolution WHERE repo=?", repo).Scan(&complete, &detail); err {
 	case nil:
 		var stats struct {
-			Status  string            `json:"status"`
-			Skipped int               `json:"skipped_files"`
-			Modules map[string]string `json:"modules"`
+			Status    string            `json:"status"`
+			Skipped   int               `json:"skipped_files"`
+			Workspace bool              `json:"workspace"`
+			Modules   map[string]string `json:"modules"`
 		}
 		if err := json.Unmarshal([]byte(detail), &stats); err != nil {
 			return evidence, fmt.Errorf("reading the Go type pass record: %w", err)
 		}
+		evidence.workspace = stats.Workspace
 		evidence.skipped, evidence.modules = stats.Skipped, stats.Modules
 		// A skipped pass is recorded as complete: repeating it changes nothing.
 		if stats.Status == "skipped" {
@@ -828,16 +831,28 @@ func loadGoEvidence(ctx context.Context, db *sql.DB, repo string) (goEvidence, e
 	return evidence, rows.Err()
 }
 
-// importGap says why imports of a Go file's package may not have resolved.
-func (e goEvidence) importGap(file string) string {
+// importGap reports gaps in workspace coverage or evidence from importers.
+func (e goEvidence) importGap(file string, importable bool) string {
+	if !e.workspace && !importable {
+		return ""
+	}
 	for dir := path.Dir(file); ; dir = path.Dir(dir) {
 		module, found := e.modules[dir]
+		if !found && dir != "." {
+			continue
+		}
 		switch {
-		case found && module == "", !found && dir == ".":
+		case e.workspace && module == "":
+			return "its package has no unique module in the active Go workspace, so type checking skips it"
+		case module == "":
 			return "no unique module path is known for its package, so imports of it are not resolved"
-		case found && dir != "." && e.skipped > 0:
+		case !importable || e.skipped == 0:
+			return ""
+		case e.workspace:
+			return "files outside the Go type check may call it through a workspace import"
+		case dir != ".":
 			return "Go files left out of type checking may use it: imports of a nested module are resolved by types only"
-		case found:
+		default:
 			return ""
 		}
 	}
@@ -869,10 +884,9 @@ func deadCodeConfidence(s codeSymbol, namespace string, goTypes goEvidence) (con
 		return "low", "an exported method may satisfy an interface outside the module or be called by reflection", true
 	case goTypes.partial != "":
 		return "low", goTypes.partial, true
-	case exported && pkg != "main":
-		if gap := goTypes.importGap(s.File); gap != "" {
-			return "low", gap, true
-		}
+	}
+	if gap := goTypes.importGap(s.File, exported && pkg != "main"); gap != "" {
+		return "low", gap, true
 	}
 	return "high", "", true
 }

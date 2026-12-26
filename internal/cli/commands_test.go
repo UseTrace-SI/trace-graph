@@ -63,10 +63,10 @@ func TestSymbolsQueryDefAndVersionCommands(t *testing.T) {
 	if !strings.Contains(capsOut, `"`+wantAnalyzer+`"`) {
 		t.Fatalf("capabilities missing active analyzer %q: %s", wantAnalyzer, capsOut)
 	}
-	if !strings.HasPrefix(wantAnalyzer, "treesitter") && wantAnalyzer != "inventory-v20" {
-		t.Fatalf("default analyzer = %q, want inventory-v20", wantAnalyzer)
+	if !strings.HasPrefix(wantAnalyzer, "treesitter") && wantAnalyzer != "inventory-v21" {
+		t.Fatalf("default analyzer = %q, want inventory-v21", wantAnalyzer)
 	}
-	if !strings.Contains(capsOut, `"analyzer_versions":["inventory-v20","treesitter-v11"]`) {
+	if !strings.Contains(capsOut, `"analyzer_versions":["inventory-v21","treesitter-v11"]`) {
 		t.Fatalf("capabilities analyzer_versions drifted: %s", capsOut)
 	}
 }

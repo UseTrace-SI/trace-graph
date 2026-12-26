@@ -55,7 +55,7 @@ not on your `PATH`.
 
 | Option | Environment variable | Default | Meaning |
 | --- | --- | --- | --- |
-| `--version VERSION` | `TRACE_VERSION` | the version the site serves | Install a specific bundle, for example `v0.0.2`. |
+| `--version VERSION` | `TRACE_VERSION` | the version the site serves | Install a specific bundle, for example `v0.0.3`. |
 | `--install-dir DIRECTORY` | `TRACE_INSTALL_DIR` | `~/.local/bin` | Where the binaries go. |
 | | `TRACE_REQUIRE_COMPANIONS` | `1` for the hosted installer | `1` installs `trace-brain` and `trace-graph` with `trace`; `0` installs only `trace` and `trc`. |
 | `-h`, `--help` | | | Show usage. |
@@ -63,11 +63,12 @@ not on your `PATH`.
 Pass options through the pipe with `sh -s --`:
 
 ```sh
-curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.2 --install-dir "$HOME/bin"
+curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.3 --install-dir "$HOME/bin"
 ```
 
-`trace-graph version` prints the bundle version, `trace-graph 0.0.2` for this
-one. If it prints something else, that is the version the installer delivered.
+Run `"$HOME/bin/trace-graph" version` to verify the installed copy. For this
+example, the expected output is `trace-graph 0.0.3`. Running an unqualified
+`trace-graph` can select a different installation earlier on your `PATH`.
 
 ### Downloading a bundle by hand
 
@@ -76,7 +77,7 @@ Bundles are named `trace_<version>_<os>_<arch>.tar.gz` and sit next to a
 `darwin` or `linux`; `<arch>` is `amd64` or `arm64`.
 
 ```sh
-VERSION=0.0.2 OS=linux ARCH=amd64
+VERSION=0.0.3 OS=linux ARCH=amd64
 curl -fsSLO "https://usetrace.si/downloads/v$VERSION/trace_${VERSION}_${OS}_${ARCH}.tar.gz"
 curl -fsSLO "https://usetrace.si/downloads/v$VERSION/checksums.txt"
 sha256sum --check --ignore-missing checksums.txt   # macOS: shasum -a 256 --check --ignore-missing checksums.txt
@@ -89,8 +90,8 @@ the build.
 
 ### Windows
 
-0.0.2 publishes `trace_0.0.2_windows_amd64.zip` and
-`trace_0.0.2_windows_arm64.zip`, each containing `trace-graph.exe` alongside
+0.0.3 publishes `trace_0.0.3_windows_amd64.zip` and
+`trace_0.0.3_windows_arm64.zip`, each containing `trace-graph.exe` alongside
 `trace.exe` and `trace-brain.exe`, and the hosted PowerShell installer installs
 all three:
 
@@ -134,9 +135,9 @@ To stamp a version the way the bundle build does:
 
 ```sh
 go build -trimpath \
-  -ldflags "-s -w -X github.com/UseTrace-SI/trace-graph/internal/cli.Version=0.0.2" \
+  -ldflags "-s -w -X github.com/UseTrace-SI/trace-graph/internal/cli.Version=0.0.3" \
   -o trace-graph ./cmd/trace-graph
-./trace-graph version          # trace-graph 0.0.2
+./trace-graph version          # trace-graph 0.0.3
 ```
 
 Platform coverage:

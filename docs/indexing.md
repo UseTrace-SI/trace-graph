@@ -124,7 +124,11 @@ file's symbols disappear on the next successful generation.
 A refresh with no changed or deleted file, a complete previous type pass and
 unchanged Go file entries (names and types, including ignored and symlinked
 files) in every type-checked directory skips resolution entirely, unless the
-module path in a nested `go.mod` changed. The fingerprint of both is stored in the pass record (`go_types.go_dirs_digest` in
+module paths or their selection by `go.work` changed. Editing an existing
+`go.work` can therefore refresh targets without reparsing unchanged sources.
+Creating or removing the workspace file changes import hints and invalidates
+source caches. The resolution fingerprint is stored in the pass record
+(`go_types.go_dirs_digest` in
 `health`), so a pass written by a binary that did not record it is redone
 once. Go sources skipped by their stat key are read only when the type pass
 runs. Editing only a `tsconfig.json` refreshes relationship targets without
@@ -197,7 +201,7 @@ change source files.
 Within schema 6, the table `stored_calls` was added without a new number: an
 older binary ignores it and still keeps it correct when it rewrites a file.
 
-A new analyzer version (`inventory-v20`, `treesitter-v11`) triggers one full
+A new analyzer version (`inventory-v21`, `treesitter-v11`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits
@@ -211,6 +215,7 @@ re-analysis. Existing data is kept until that refresh succeeds.
 | Git path listing | 4 MiB |
 | `.traceignore` | 64 KiB |
 | Go source retained for the type pass | 32 MiB per index |
+| Go configuration | 1 MiB each for the root `go.work` and each `go.mod`, 8 MiB total for nested module reads |
 | Dispatch edges | 32 per interface call, 100,000 per repository |
 | `tsconfig.json` reads | 64 KiB per file, 4 MiB per analysis, 16 inheritance levels |
 | Named re-export forwards followed | 16 |

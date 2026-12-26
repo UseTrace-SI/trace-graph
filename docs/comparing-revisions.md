@@ -129,7 +129,7 @@ moved or edited.
 | Deadline | 2 minutes |
 | Tree listing | 4 MiB and 100,000 entries per revision |
 | Source | 8 MiB per file, 512 MiB per revision |
-| Symbol and relationship observations | 100,000 rows per revision |
+| Symbol and relationship observations | 500,000 rows per revision |
 | Policy file, signature | 64 KiB each |
 | Symbol metadata | 32 MiB per revision |
 | Output | 32 MiB |
@@ -140,8 +140,10 @@ The default analyzer type-checks in-repository Go calls from each commit's
 blobs and file inventory. It resolves statically known receiver methods,
 including promoted methods where the package inventory supports the result.
 It checks the host's Go build variant without cgo and limits retained Go
-source to 32 MiB per revision. It uses the root module and skips nested
-modules and vendor directories in the type pass. Missing package files and
+source to 32 MiB per revision. Review evidence and `tests --base` use each
+commit's own [nested modules and root workspace](languages.md#go). They
+read up to 1 MiB per Go configuration file, with an 8 MiB total budget for
+nested module files. Vendor directories stay excluded. Missing package files and
 unmodeled dependency types can leave calls unresolved. `base_go_types` and
 `head_go_types` (in review evidence) give the pass status, file and package
 counts, and type errors. The Tree-sitter build keeps its syntax-only Go call

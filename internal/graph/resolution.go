@@ -25,8 +25,8 @@ type goTypeOptions struct {
 	// Revision analysis supplies its Git tree's inventory instead of listing
 	// the checkout. It only needs call targets for review.
 	unseenFiles func(dir string, seen map[string]bool) bool
-	// modules is the checkout's goModules. Revision analysis leaves it out
-	// and resolves the root module alone.
+	// modules and workspace describe the source tree being analyzed.
+	workspace   bool
 	modules     map[string]string
 	reviewCalls bool
 }
@@ -41,13 +41,14 @@ type goTypeStats struct {
 	SkippedFiles int    `json:"skipped_files"`
 	// IncompletePackages have Go files the pass did not see; promoted
 	// methods and implements edges of their types keep syntax evidence.
-	IncompletePackages int `json:"incomplete_packages"`
-	TypeErrors         int `json:"type_errors"`
-	TypedCalls         int `json:"typed_calls"`
-	DynamicCalls       int `json:"dynamic_calls"`
-	Implements         int `json:"implements"`
-	Dispatch           int `json:"dispatch"`
-	DispatchSkipped    int `json:"dispatch_skipped"`
+	IncompletePackages int  `json:"incomplete_packages"`
+	TypeErrors         int  `json:"type_errors"`
+	TypedCalls         int  `json:"typed_calls"`
+	DynamicCalls       int  `json:"dynamic_calls"`
+	Implements         int  `json:"implements"`
+	Dispatch           int  `json:"dispatch"`
+	DispatchSkipped    int  `json:"dispatch_skipped"`
+	Workspace          bool `json:"workspace,omitempty"`
 	// Modules maps each directory with a go.mod to its module path. An empty
 	// path means that imports of the module's packages do not resolve.
 	Modules map[string]string `json:"modules,omitempty"`

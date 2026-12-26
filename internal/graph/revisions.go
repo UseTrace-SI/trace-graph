@@ -519,26 +519,36 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, dep
 		return stats, err
 	}
 	defer batch.stop(false)
-	module := ""
+	goConfigs := map[string]revisionEntry{}
 	for _, entry := range selected.entries {
-		if entry.file == "go.mod" && !p.excluded(entry.file) {
-			if !entry.regular() {
-				return stats, fmt.Errorf("committed go.mod must be regular")
-			}
-			data, err := batch.read(entry, 1<<20)
-			if err != nil {
-				return stats, err
-			}
-			module = moduleFromText(data)
-			break
+		if entry.file == "go.work" || path.Base(entry.file) == "go.mod" {
+			goConfigs[entry.file] = entry
 		}
 	}
+	project, err := readGoProject(func(name string) ([]byte, bool, error) {
+		entry, ok := goConfigs[name]
+		if !ok || p.excluded(name) {
+			return nil, ok, nil
+		}
+		if !entry.regular() && name == "go.mod" {
+			return nil, true, fmt.Errorf("committed go.mod must be regular")
+		}
+		if name != "go.mod" && (!entry.regular() || entry.size > maxGoConfigBytes) {
+			return nil, true, nil
+		}
+		data, err := batch.read(entry, maxGoConfigBytes)
+		return data, true, err
+	})
+	if err != nil {
+		return stats, err
+	}
+	module := project.syntaxModule()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return stats, err
 	}
 	defer tx.Rollback()
-	for _, table := range []string{"relations", "symbols", "file_cache_v2", "repo_state"} {
+	for _, table := range []string{"relations", "symbols", "file_cache_v2", "repo_state", "repo_resolution"} {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE repo=?", p.root); err != nil {
 			return stats, err
 		}
@@ -628,12 +638,31 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, dep
 		return stats, fmt.Errorf("resolving committed imports and lexical calls: %w", err)
 	}
 	if reviewCalls {
-		typeStats, err := resolveGoTypes(ctx, tx, p.root, module, goFiles.sources, goFiles.overBudget, goTypeOptions{
+		dirs := map[string]bool{}
+		for _, file := range paths {
+			if goTypesEnabled && goBuildFilename(path.Base(file)) {
+				dirs[path.Dir(file)] = true
+			}
+		}
+		modules, err := project.modules(dirs)
+		if err != nil {
+			return stats, err
+		}
+		typeStats, err := resolveGoTypes(ctx, tx, p.root, goFiles.sources, goFiles.overBudget, goTypeOptions{
 			unseenFiles: goFiles.unseen, reviewCalls: depth == analyzeCalls,
+			modules: modules, workspace: project.workspace != nil,
 		})
 		if err != nil {
 			return stats, fmt.Errorf("resolving committed Go calls: %w", err)
 		}
+		if depth == analyzeEverything {
+			// Test names must use the exact module selection of this commit.
+			if err := saveGoStats(ctx, tx, p.root, typeStats); err != nil {
+				return stats, err
+			}
+		}
+		// Review statistics never include module names from the source.
+		typeStats.Modules = nil
 		stats.GoTypes = &typeStats
 	}
 	if err := batch.stop(true); err != nil {

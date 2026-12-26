@@ -270,6 +270,9 @@ func relevantTests(ctx context.Context, db *sql.DB, repo string, read, readBase 
 		return nil, err
 	}
 	p := &testPlanner{graph: g, read: read, readBase: readBase, depth: depth, before: map[string]*fileView{}, now: map[declaration]bool{}, tests: map[string]CandidateTest{}, jsTests: map[string][]jsTest{}, packages: map[string]string{}}
+	if g.goModules != nil {
+		p.packages = g.goTestPackages()
+	}
 	out := &RelevantTests{Changed: []ChangedCode{}, Tests: []CandidateTest{}, Removed: []CodeRef{}, ChangedTests: []CandidateTest{}, Skipped: []SkippedChange{}}
 	slices.SortFunc(changes, func(a, b fileChange) int { return strings.Compare(a.Path, b.Path) })
 	for _, s := range g.symbols {
@@ -778,10 +781,37 @@ func (p *testPlanner) candidate(s *graphSymbol) (*CandidateTest, error) {
 	return test, nil
 }
 
+// goTestPackages binds reports to unambiguous, active Go packages only.
+// If two directories can produce one report path, do not credit either.
+func (g *codeGraph) goTestPackages() map[string]string {
+	names := map[string]string{}
+	dirs := map[string]string{}
+	for file := range g.files {
+		if !strings.HasSuffix(file, ".go") {
+			continue
+		}
+		dir := pathpkg.Dir(file)
+		if _, seen := names[dir]; seen {
+			continue
+		}
+		name, ok := goImportPath(g.goModules, dir)
+		if !ok {
+			names[dir] = ""
+			continue
+		}
+		if other, seen := dirs[name]; seen {
+			names[other], names[dir] = "", ""
+			continue
+		}
+		dirs[name], names[dir] = dir, name
+	}
+	return names
+}
+
 // goPackage is the import path of a directory: its module's path and the
 // rest of the way.
 func (p *testPlanner) goPackage(dir string) string {
-	if known, ok := p.packages[dir]; ok {
+	if known, ok := p.packages[dir]; ok || p.graph.goModules != nil {
 		return known
 	}
 	path := ""

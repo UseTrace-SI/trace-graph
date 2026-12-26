@@ -54,14 +54,16 @@ export PATH="$HOME/.local/bin:$PATH"
 trace-graph version
 ```
 
-To pin this version, pass it to the installer:
+To pin a published bundle, pass its version to the installer. This example
+uses 0.0.3. The workspace support described below requires a build whose
+`trace-graph capabilities` reports `inventory-v21`.
 
 ```sh
-curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.2
+curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.3
 ```
 
-`trace-graph version` prints the bundle version, `trace-graph 0.0.2` for this
-one. The 0.0.2 Windows archives include `trace-graph.exe`, and the hosted
+`trace-graph version` prints `trace-graph 0.0.3` for that example.
+The 0.0.3 Windows archives include `trace-graph.exe`, and the hosted
 PowerShell installer installs it; Windows remains a preview. See
 [installation](docs/install.md) for options, including `--install-dir`.
 
@@ -89,7 +91,7 @@ CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
 This needs a C compiler, because the Tree-sitter grammars are C. The two
 builds are different analyzers, not a superset of each other:
 
-| | Default build (`inventory-v20`) | `-tags treesitter` (`treesitter-v11`) |
+| | Default build (`inventory-v21`) | `-tags treesitter` (`treesitter-v11`) |
 | --- | --- | --- |
 | Toolchain | pure Go | cgo and a C compiler |
 | Languages | 34 (see below) | Go, Python, JavaScript, TypeScript, Rust, Java, C, C++, Ruby |
@@ -154,7 +156,7 @@ change (Ctrl-C stops it).
 
 | Precision | Languages | What is indexed |
 | --- | --- | --- |
-| Type-checked | Go | Declarations with extents. Calls resolved across the module by `go/types`, with syntax evidence where types are unknown. `implements` and interface `dispatch` edges. net/http, gorilla, chi, gin and echo routes. |
+| Type-checked | Go | Declarations with extents. Calls resolved across local modules by `go/types`, including [workspaces selected by a root `go.work`](docs/languages.md#go). Syntax evidence where types are unknown. `implements` and interface `dispatch` edges. net/http, gorilla, chi, gin and echo routes. |
 | Declaration-aware lexical | TypeScript, JavaScript, Python, Rust, Java | Declarations with extents and containers. Calls resolved through same-file declarations and explicit imports. Imports resolved to repository files, including `tsconfig.json` path aliases. `extends`/`implements`. Express/Hono and FastAPI/Flask routes. |
 | Lexical inventory | C, C++, Ruby, C#, Kotlin, Swift, Scala, Dart, PHP, Lua, R, SQL, shell, Haskell, Elixir, Erlang, Clojure, CUE, Groovy, HCL/Terraform, Julia, OCaml, Objective-C, Perl, Protobuf, Zig | Line-level declarations. No calls. |
 | SCIP import | any language with a [SCIP](docs/scip.md) indexer | Compiler-resolved symbols, reference edges and `implements` edges from an index file. |

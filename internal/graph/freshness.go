@@ -73,11 +73,16 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 	if err != nil {
 		return freshnessInterrupted(ctx, out, err)
 	}
-	modDigest, err := goModDigest(root)
+	anchor, err := os.OpenRoot(root)
 	if err != nil {
-		return out, fmt.Errorf("reading go.mod: %w", err)
+		return out, err
 	}
-	digestPrefix := fmt.Sprintf("%s@%s/%s:%s:", analyzerVersion, runtime.GOOS, runtime.GOARCH, modDigest)
+	defer anchor.Close()
+	project, err := checkoutGoProject(anchor)
+	if err != nil {
+		return out, fmt.Errorf("reading Go configuration: %w", err)
+	}
+	digestPrefix := fmt.Sprintf("%s@%s/%s:%s:", analyzerVersion, runtime.GOOS, runtime.GOARCH, project.digest)
 	start := time.Now()
 	seen := map[string]bool{}
 	goDirs := map[string]bool{}
@@ -134,7 +139,7 @@ func CheckFreshness(ctx context.Context, repo string, db Querier) (Freshness, er
 			differing = append(differing, rel)
 		}
 	}
-	dirDigest, err := goDirectoryDigest(root, goDirs)
+	dirDigest, _, err := goDirectoryDigest(anchor, project, goDirs)
 	if err != nil {
 		return freshnessInterrupted(ctx, out, err)
 	}

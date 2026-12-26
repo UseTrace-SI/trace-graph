@@ -124,9 +124,9 @@ type goMethodValue struct {
 // unknown type keeps its syntax result instead of a guess. It also records
 // implements edges between module types and dispatch edges from interface
 // calls to module implementations.
-func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, sources []goSource, overBudget bool, options goTypeOptions) (goTypeStats, error) {
+func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo string, sources []goSource, overBudget bool, options goTypeOptions) (goTypeStats, error) {
 	if overBudget {
-		return goTypeStats{Status: "skipped", Reason: "go_source_budget"}, nil
+		return goTypeStats{Status: "skipped", Reason: "go_source_budget", Modules: options.modules, Workspace: options.workspace}, nil
 	}
 	stop := time.Now().Add(goTypeTimeBudget)
 	if deadline, ok := ctx.Deadline(); ok && deadline.Add(-goTypeReserve).Before(stop) {
@@ -147,10 +147,7 @@ func resolveGoTypes(ctx context.Context, tx *sql.Tx, repo, module string, source
 		decls:      map[token.Pos]*goDecl{},
 		outcomes:   map[string]goOutcome{},
 		conflicts:  map[string]bool{},
-		stats:      goTypeStats{Status: "complete", Modules: options.modules},
-	}
-	if options.modules == nil && module != "" {
-		pass.options.modules = map[string]string{".": module}
+		stats:      goTypeStats{Status: "complete", Modules: options.modules, Workspace: options.workspace},
 	}
 	pass.load(sources)
 	for _, pkg := range pass.packages {
@@ -284,6 +281,11 @@ func (p *goTypePass) load(sources []goSource) {
 			continue
 		}
 		path, importable := goImportPath(p.options.modules, dir)
+		if p.options.workspace && !importable {
+			// An inactive module may import a different version entirely.
+			p.stats.SkippedFiles += len(entry.files)
+			continue
+		}
 		incomplete := broken[dir] || p.options.unseenFiles(dir, delivered[dir])
 		if incomplete {
 			p.stats.IncompletePackages++
@@ -310,23 +312,11 @@ func (p *goTypePass) load(sources []goSource) {
 			p.index(pkg)
 		}
 		if len(main.files) > 0 && importable {
+			// Two different module paths can still expose the same package.
+			if _, exists := p.byPath[path]; exists {
+				main = nil
+			}
 			p.byPath[path] = main
-		}
-	}
-}
-
-// goImportPath is the import path of a directory: the path of the nearest
-// module and the rest of the way. Without a module nothing can import it.
-func goImportPath(modules map[string]string, dir string) (path string, importable bool) {
-	for at := dir; ; at = pathpkg.Dir(at) {
-		module, found := modules[at]
-		switch {
-		case found && module == "", !found && at == ".":
-			return dir, false
-		case found && at == ".":
-			return pathpkg.Join(module, dir), true
-		case found:
-			return module + strings.TrimPrefix(dir, at), true
 		}
 	}
 }

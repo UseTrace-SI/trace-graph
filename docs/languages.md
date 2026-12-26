@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v20`) | Tree-sitter build (`treesitter-v11`) |
+| Language (extensions) | Default build (`inventory-v21`) | Tree-sitter build (`treesitter-v11`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -60,13 +60,25 @@ never loaded, so their types are unknown.
 - **Which files.** Files are matched for the host platform without cgo.
   `testdata`, `_` and `.` directories, and directories with more than one
   package, are skipped. In-package and external tests are checked.
-- **Nested modules.** A directory with its own `go.mod` is a module of its
-  own, and its packages are imported by that module's path; `go_types.modules`
-  lists them. Only the type pass knows these paths: a file it does not check
-  resolves imports of the root module alone. When two directories declare the
-  same module path, imports of it stay unresolved, unless one of them is the
-  root module. Whether `go.mod` or `go.work` selects another version of a
-  module is not read.
+- **Nested modules.** A directory with its own `go.mod` defines a module.
+  `go_types.modules` shows the import path for each discovered module. Without
+  a workspace, duplicate module paths stay unresolved unless one is the root
+  module, in which case the root wins. The syntax pass alone can resolve only
+  imports of the root module.
+- **Workspaces.** A repository-root `go.work` restricts type checking to
+  modules named by relative `use` paths, including `use .` for the root.
+  Single-line directives and grouped paths, including double-quoted paths,
+  work. For example, if two local copies declare the same module, add only
+  the copy you use and the modules that import it. Selecting both leaves
+  their imports unresolved. Files in other modules keep local syntax
+  evidence. Imports in a workspace require type evidence.
+  Graph uses the checkout's configuration for indexing and each commit's
+  own files for review and test selection. A local `go.work` ignored by Git
+  therefore affects only the checkout. Graph honors `.traceignore` for
+  these files. A present but excluded, symlinked or oversized workspace file
+  selects no modules. Graph does not run the Go command, validate an entire
+  workspace, follow absolute or external paths, consult `GOWORK`, or model
+  dependency versions, `replace` directives or nested workspaces.
 - **Typed calls.** A call resolves `typed` through variable and
   factory-return types, cross-file and import aliases, promoted methods and
   fields, and generic instantiations. Anything depending on an unknown type

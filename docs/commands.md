@@ -271,6 +271,12 @@ Lists the tests that can reach some code, and why each one was selected. Name
 the code by its lines, or use `--base` for everything that changed since a
 commit.
 
+For Go, the default analyzer resolves imports across [workspace
+modules](languages.md#go). An inactive module can still have tests suggested
+by local syntax. The JSON report omits the Go `package` field when the
+directory is inactive or the import path is ambiguous. This keeps a test
+result from a different copy of the module from matching by name.
+
 ```console
 $ trace-graph tests internal/graph/changed_lines.go:47
 Tests that can reach the changed code, from the index:
@@ -594,7 +600,7 @@ One JSON object describing the index:
 | `call_resolution` | Call sites by resolution: `typed`, `lexical`, `scip`, `dynamic`, `unresolved`. |
 | `relations` | Relationships by kind: `call`, `import`, `route`, `implements`, `extends`, `dispatch`. |
 | `files_with_warnings`, `file_warnings` | Count, and up to 20 entries, of files whose analysis was incomplete. |
-| `go_types` | Record of the Go type pass: `status`, `packages`, `incomplete_packages`, `files`, `skipped_files`, `type_errors`, `typed_calls`, `dynamic_calls`, `implements`, `dispatch`, `dispatch_skipped`, and `modules`: the module path of each directory with a `go.mod`, empty when imports of it cannot be resolved. |
+| `go_types` | Record of the Go type pass: `status`, `packages`, `incomplete_packages`, `files`, `skipped_files`, `type_errors`, `typed_calls`, `dynamic_calls`, `implements`, `dispatch`, `dispatch_skipped`, `workspace` (true when a root `go.work` guides the pass), and `modules` (each discovered module directory and its path, empty for inactive or ambiguous modules). |
 | `analysis` | The analyzer description that `capabilities` prints. |
 
 A high `unresolved_calls` count is normal: calls into the standard library
@@ -727,7 +733,7 @@ trace-graph capabilities [--json]
 ```
 
 JSON description of the analyzer compiled into this executable: `version`,
-`analyzer` (`inventory-v20` or `treesitter-v11`), `analyzer_versions`,
+`analyzer` (`inventory-v21` or `treesitter-v11`), `analyzer_versions`,
 `languages`, `relationships` and at most eight `limitations`. The output is
 JSON with or without `--json`.
 

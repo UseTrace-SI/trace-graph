@@ -10,22 +10,6 @@ type revisionGoFiles struct {
 }
 
 func collectRevisionGoFiles(entries []revisionEntry) revisionGoFiles {
-	nested := map[string]bool{}
-	for _, entry := range entries {
-		if path.Base(entry.file) == "go.mod" && entry.file != "go.mod" {
-			nested[path.Dir(entry.file)] = true
-		}
-	}
-	withinModule := map[string]bool{".": true}
-	var eligible func(string) bool
-	eligible = func(dir string) bool {
-		if known, ok := withinModule[dir]; ok {
-			return known
-		}
-		valid := !nested[dir] && path.Base(dir) != "vendor" && eligible(path.Dir(dir))
-		withinModule[dir] = valid
-		return valid
-	}
 	files := revisionGoFiles{dirs: map[string][]string{}}
 	for _, entry := range entries {
 		dir, name := path.Split(entry.file)
@@ -33,11 +17,9 @@ func collectRevisionGoFiles(entries []revisionEntry) revisionGoFiles {
 			continue
 		}
 		dir = path.Clean(dir)
-		if eligible(dir) {
-			// Include non-regular or excluded entries in the inventory. Their
-			// absence from the delivered sources makes the package incomplete.
-			files.dirs[dir] = append(files.dirs[dir], name)
-		}
+		// Include non-regular or excluded entries in the inventory. Their
+		// absence from the delivered sources makes the package incomplete.
+		files.dirs[dir] = append(files.dirs[dir], name)
 	}
 	return files
 }

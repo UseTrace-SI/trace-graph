@@ -216,3 +216,17 @@ func (t T) declared() {
 		t.Errorf("reason: %q", reason["internal/x.helper"])
 	}
 }
+
+func TestDeadCodeOutsideGoWorkspace(t *testing.T) {
+	confidence, reason := deadCodeIn(t, map[string]string{
+		"go.work":               "use .\n",
+		"go.mod":                "module example.com/shop\n",
+		"internal/cart/cart.go": "package cart\nfunc Price() {}\nfunc idle() {}\n",
+		"legacy/go.mod":         "module example.com/shop/legacy\n",
+		"legacy/main.go":        "package main\nimport \"example.com/shop/internal/cart\"\nfunc main() { cart.Price() }\nfunc local() {}\n",
+	})
+	wantDeadCode(t, confidence, "internal/cart.Price:low internal/cart.idle:high legacy.local:low")
+	if !strings.Contains(reason["legacy.local"], "workspace") {
+		t.Errorf("reason: %q", reason["legacy.local"])
+	}
+}

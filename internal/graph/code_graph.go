@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"maps"
 	"slices"
 	"strings"
@@ -56,10 +57,11 @@ type graphImport struct{ symbol, module string }
 // codeGraph is one repository's index in memory, for questions that follow
 // many relationships at once.
 type codeGraph struct {
-	symbols map[string]*graphSymbol
-	files   map[string][]*graphSymbol // in line order
-	in      map[string][]graphEdge    // uses of a declaration
-	out     map[string][]graphEdge    // what a declaration uses
+	goModules map[string]string
+	symbols   map[string]*graphSymbol
+	files     map[string][]*graphSymbol // in line order
+	in        map[string][]graphEdge    // uses of a declaration
+	out       map[string][]graphEdge    // what a declaration uses
 	// unknown holds calls without a known target, by the name they use.
 	unknown  map[string][]graphEdge
 	imports  map[string][]graphImport // by importing file
@@ -75,6 +77,18 @@ func loadCodeGraph(ctx context.Context, db *sql.DB, repo string) (*codeGraph, er
 		return nil, err
 	}
 	defer tx.Rollback()
+	// Read the module map in the same transaction as calls and declarations.
+	var modules sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT coalesce(json_extract(detail,'$.modules'),'{}')
+		FROM repo_resolution WHERE repo=? AND json_extract(detail,'$.status') IN ('complete','partial','skipped')`, repo).Scan(&modules)
+	if err != nil && err != sql.ErrNoRows && !strings.Contains(err.Error(), "no such table") {
+		return nil, err
+	}
+	if modules.Valid {
+		if err := json.Unmarshal([]byte(modules.String), &g.goModules); err != nil {
+			return nil, err
+		}
+	}
 	scope := scopedID(repo, "")
 	rows, err := tx.QueryContext(ctx, `SELECT s.id,s.file,s.name,s.kind,s.line,COALESCE(c.end_line,s.line),COALESCE(s.signature,''),COALESCE(sc.namespace,''),COALESCE(r.receiver,'')
 		FROM symbols s LEFT JOIN symbol_content c ON c.symbol_id=s.id LEFT JOIN symbol_scopes sc ON sc.symbol_id=s.id LEFT JOIN symbol_receivers r ON r.symbol_id=s.id

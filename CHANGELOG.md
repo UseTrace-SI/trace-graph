@@ -13,6 +13,12 @@ bundle's.
 
 ### Added
 
+- **Go workspaces.** The default analyzer uses the root `go.work` to choose
+  local modules for call targets and relevant tests. Review evidence and
+  `tests --base` now check nested modules in each commit, including when
+  there is no workspace. Switching between two copies in `go.work` updates
+  the affected links on refresh.
+
 - **Relevant tests.** `trace-graph tests` and the MCP tool `graph_tests` list
   the tests that can reach given lines, or everything that changed since a
   commit, and say what connects each one: calls resolved by types, a SCIP
@@ -25,10 +31,11 @@ bundle's.
 
 ### Changed
 
-- **Analyzers `inventory-v20` and `treesitter-v11`.** JavaScript and TypeScript tests are recognized
+- **Analyzers `inventory-v21` and `treesitter-v11`.** JavaScript and TypeScript tests are recognized
   as globals (Jest, Mocha), with `.each` tables, options and more runners, and
   Go calls inside a function that is only stored, returned or registered are
-  marked as such. The fixes below change what is stored too. The first refresh
+  marked as such. The default analyzer also handles workspace imports.
+  The fixes below change what is stored too. The first refresh
   analyzes every file again.
 - **`context` lists calls first.** Of the 50 relationships it returns, the
   references now come last.
