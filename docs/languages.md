@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v21`) | Tree-sitter build (`treesitter-v11`) |
+| Language (extensions) | Default build (`inventory-v22`) | Tree-sitter build (`treesitter-v11`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -177,14 +177,20 @@ to exactly one declaration:
 - a statically bound member of the caller's Java class;
 - a Java class of the same package.
 
-JavaScript and TypeScript named and namespace imports resolve to declarations
-exported under the requested name. For named re-exports through relative
-imports or local aliases, the resolver follows up to 16 explicit forwards to
-the declaration. Missing or excluded modules, cycles, conflicting names and
-type-only forwards leave the call unresolved. Wildcard, default and namespace
-re-exports remain module-level dependencies, and local export lists are
-recognized for unchanged names. CommonJS `exports.f = f` and shorthand
-`module.exports = { f }` still provide named declarations.
+JavaScript and TypeScript imports resolve under the exported name. For
+example, `export { run as launch }` exposes `launch`, while `run` stays
+local unless separately exported. The default analyzer also recognizes a
+named default function or class and a simple `export default run;` ending
+with a semicolon or the end of the file. It follows up to 16 explicit
+forwards, including `export { default as start } from './worker'` and a
+name imported and then exported through a local list.
+
+Missing or excluded modules, cycles, conflicting names and type-only
+bindings leave a runtime call unresolved. Type-only imports still provide
+evidence for type relationships. Wildcard and namespace re-exports remain
+module-level dependencies. A computed default expression is unresolved.
+CommonJS `exports.f = f` and shorthand `module.exports = { f }` still
+provide named declarations.
 
 **What never resolves:** names bound as parameters or locals of the caller or
 of any enclosing function, names a file both imports and declares, reassigned

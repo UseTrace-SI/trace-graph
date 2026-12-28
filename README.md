@@ -56,7 +56,7 @@ trace-graph version
 
 To pin a published bundle, pass its version to the installer. This example
 uses 0.0.3. The workspace support described below requires a build whose
-`trace-graph capabilities` reports `inventory-v21`.
+`trace-graph capabilities` reports `inventory-v22`.
 
 ```sh
 curl -fsSL https://usetrace.si/install.sh | sh -s -- --version v0.0.3
@@ -91,7 +91,7 @@ CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
 This needs a C compiler, because the Tree-sitter grammars are C. The two
 builds are different analyzers, not a superset of each other:
 
-| | Default build (`inventory-v21`) | `-tags treesitter` (`treesitter-v11`) |
+| | Default build (`inventory-v22`) | `-tags treesitter` (`treesitter-v11`) |
 | --- | --- | --- |
 | Toolchain | pure Go | cgo and a C compiler |
 | Languages | 34 (see below) | Go, Python, JavaScript, TypeScript, Rust, Java, C, C++, Ruby |

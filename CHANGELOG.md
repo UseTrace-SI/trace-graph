@@ -13,6 +13,12 @@ bundle's.
 
 ### Added
 
+- **JavaScript and TypeScript exports.** The default analyzer follows
+  explicit local aliases, named defaults and imported names exported again
+  through a local list. Type-only imports can still explain a type
+  relationship without creating a runtime call. Refreshing an exporter
+  updates links from unchanged files.
+
 - **Go workspaces.** The default analyzer uses the root `go.work` to choose
   local modules for call targets and relevant tests. Review evidence and
   `tests --base` now check nested modules in each commit, including when

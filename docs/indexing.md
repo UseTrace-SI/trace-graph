@@ -201,7 +201,7 @@ change source files.
 Within schema 6, the table `stored_calls` was added without a new number: an
 older binary ignores it and still keeps it correct when it rewrites a file.
 
-A new analyzer version (`inventory-v21`, `treesitter-v11`) triggers one full
+A new analyzer version (`inventory-v22`, `treesitter-v11`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits

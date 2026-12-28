@@ -84,13 +84,16 @@ var (
 	jsExportedLine        = regexp.MustCompile(`^\s*export\b`)
 	jsExportList          = regexp.MustCompile(`(?m)^[ \t]*export[ \t]*\{([^}]*)\}[ \t]*;?[ \t]*$`)
 	jsDefaultExportedLine = regexp.MustCompile(`^\s*export\s+default\b`)
-	cjsExportAssign       = regexp.MustCompile(`(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)[ \t]*=[ \t]*([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*$`)
-	cjsExportObject       = regexp.MustCompile(`\bmodule\.exports\s*=\s*\{`)
-	rustImpl              = regexp.MustCompile(`^\s*(?:unsafe\s+)?impl\b(?:\s*<[^{]*?>)?\s+(?:([A-Za-z_][\w:]*)(?:<[^{]*?>)?\s+for\s+)?([A-Za-z_][\w:]*)`)
-	heritageWord          = regexp.MustCompile(`\b(extends|implements|permits)\b`)
-	pyBases               = regexp.MustCompile(`^[ \t]*class[ \t]+[A-Za-z_]\w*[ \t]*\(`)
-	lexStaticWord         = regexp.MustCompile(`\b(?:static|private)\b`)
-	javaModifier          = wordSet("public protected private abstract static final synchronized native default strictfp transient sealed non-sealed")
+	// Expressions and instances are not declarations. Require a semicolon
+	// or EOF so a call continued on the next line cannot look like a name.
+	jsDefaultIdentifier = regexp.MustCompile(`(?m)^[ \t]*export[ \t]+default[ \t]+([A-Za-z_$][\w$]*)[ \t]*(?:;[ \t]*\r?$|\s*\z)`)
+	cjsExportAssign     = regexp.MustCompile(`(?m)^[ \t]*(?:module\.)?exports\.([A-Za-z_$][\w$]*)[ \t]*=[ \t]*([A-Za-z_$][\w$]*)[ \t]*;?[ \t]*$`)
+	cjsExportObject     = regexp.MustCompile(`\bmodule\.exports\s*=\s*\{`)
+	rustImpl            = regexp.MustCompile(`^\s*(?:unsafe\s+)?impl\b(?:\s*<[^{]*?>)?\s+(?:([A-Za-z_][\w:]*)(?:<[^{]*?>)?\s+for\s+)?([A-Za-z_][\w:]*)`)
+	heritageWord        = regexp.MustCompile(`\b(extends|implements|permits)\b`)
+	pyBases             = regexp.MustCompile(`^[ \t]*class[ \t]+[A-Za-z_]\w*[ \t]*\(`)
+	lexStaticWord       = regexp.MustCompile(`\b(?:static|private)\b`)
+	javaModifier        = wordSet("public protected private abstract static final synchronized native default strictfp transient sealed non-sealed")
 )
 
 var lexKeywords = map[string]map[string]bool{
@@ -130,6 +133,14 @@ func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error
 			continue
 		}
 		out.namespace = lexNamespace(rel, d.container, d.static, d.exported)
+		// Public aliases belong to this binding. Keep them out of the
+		// local name index, including on an incremental re-resolution.
+		if exposed := s.exports[d.name]; d.container == "" && len(exposed) > 0 {
+			out.namespace += "#as:" + strings.Join(exposed, ",")
+			// One copy per local name bounds storage even with repeated
+			// declarations. The resolver still checks uniqueness.
+			delete(s.exports, d.name)
+		}
 		out.symbol(d.id, d.name, d.kind, d.line, d.signature)
 		out.content(d.id, lexContent(s, hashText, d), d.endLine)
 	}
@@ -325,14 +336,26 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 		// Only a local export under its own name marks the declaration itself
 		// as a named export. An export-from statement has no local binding.
 		exported := map[string]bool{}
+		s.exports = map[string][]string{}
+		for _, match := range jsDefaultIdentifier.FindAllStringSubmatchIndex(s.mask, -1) {
+			// A tagged template looks like a bare name in the mask.
+			if s.mask[match[0]:match[1]] != s.code[match[0]:match[1]] {
+				continue
+			}
+			name := s.mask[match[2]:match[3]]
+			s.exports[name] = append(s.exports[name], "default")
+		}
 		for _, m := range jsExportList.FindAllStringSubmatchIndex(s.mask, -1) {
 			if token, _ := s.identAt(m[1]); token == "from" && !strings.HasSuffix(strings.TrimSpace(s.mask[m[0]:m[1]]), ";") {
 				continue
 			}
 			for _, item := range strings.Split(s.mask[m[2]:m[3]], ",") {
 				name, alias, typeOnly := jsNamedSpecifier(item)
-				if name != "" && name == alias && !typeOnly {
-					exported[name] = true
+				if name != "" && !typeOnly {
+					s.exports[name] = append(s.exports[name], alias)
+					if name == alias {
+						exported[name] = true
+					}
 				}
 			}
 		}
@@ -356,6 +379,9 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 			}
 		}
 		for _, d := range decls {
+			if d.container == "" && jsDefaultExportedLine.MatchString(d.signature) {
+				s.exports[d.name] = append(s.exports[d.name], "default")
+			}
 			if d.container == "" && exported[d.name] {
 				d.exported = true
 			}
@@ -363,7 +389,7 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 	}
 	assigned := lexAssignments(lang, s)
 	for _, d := range decls {
-		if d.callable && d.container == "" {
+		if (d.callable || d.scope && s.exports != nil) && d.container == "" {
 			for _, line := range assigned[d.name] {
 				if line != d.line {
 					// A reassigned binding holds a function value: calls

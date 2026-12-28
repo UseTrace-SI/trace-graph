@@ -59,10 +59,11 @@ const (
 
 type lexSource struct {
 	orig, mask string
-	lines      []int       // byte offset of each line start
-	literals   map[int]int // string literal start offset -> end offset
-	braces     map[int]int // '{' offset -> offset just past its '}'
-	code       string      // mask with string literals shown as x
+	lines      []int               // byte offset of each line start
+	literals   map[int]int         // string literal start offset -> end offset
+	braces     map[int]int         // '{' offset -> offset just past its '}'
+	code       string              // mask with string literals shown as x
+	exports    map[string][]string // default analyzer: local ES binding to its explicit public names
 }
 
 func newLexSource(lang, src string) *lexSource {
@@ -872,14 +873,35 @@ func writeLexRelations(lang, repo, rel string, s *lexSource, out *fileBatch, enc
 	if lang == "" {
 		return
 	}
-	for _, imp := range extractImports(lang, s) {
+	imports := extractImports(lang, s)
+	exportedImports := map[string]int{}
+	if len(s.exports) > 0 {
+		for _, imp := range imports {
+			if imp.kind != "reexport" && imp.kind != "reexport-type" && len(s.exports[imp.local]) > 0 {
+				exportedImports[imp.local]++
+			}
+		}
+	}
+	for _, imp := range imports {
 		line, column := s.position(imp.offset)
 		to := imp.imported
 		if to == "" || imp.kind == "default" {
 			to = imp.specifier
 		}
 		id := rel + "#import:" + strconv.Itoa(line) + ":" + strconv.Itoa(column) + ":" + imp.kind + ":" + imp.local + ":" + imp.imported
-		out.relation(id, "", rel, to, "import", line, strings.Join([]string{"leximport", lang, imp.specifier, imp.imported, imp.local, imp.kind}, "\x1f"))
+		hint := []string{"leximport", lang, imp.specifier, imp.imported, imp.local, imp.kind}
+		if s.exports != nil && imp.local != "" && (imp.kind == "named" || imp.kind == "default" || imp.kind == "namespace") {
+			// Keep type-only bindings for type relationships. An import
+			// followed by a local export list is also an explicit forward.
+			var aliases []string
+			if exportedImports[imp.local] == 1 {
+				aliases = s.exports[imp.local]
+			}
+			if imp.typeOnly || len(aliases) > 0 {
+				hint = append(hint, strconv.FormatBool(imp.typeOnly), strings.Join(aliases, ","))
+			}
+		}
+		out.relation(id, "", rel, to, "import", line, strings.Join(hint, "\x1f"))
 	}
 	for _, route := range extractRoutes(lang, s) {
 		line, column := s.position(route.offset)
