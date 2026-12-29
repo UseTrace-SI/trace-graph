@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v21`) | Tree-sitter build (`treesitter-v11`) |
+| Language (extensions) | Default build (`inventory-v25`) | Tree-sitter build (`treesitter-v12`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -167,6 +167,14 @@ JSX text holding `)` or `}`, can hide such a declaration or implementation.
 Dependency package imports stay unresolved unless an explicit alias points to
 local source.
 
+A generated JavaScript file can still import `./worker.ts`. For a relative
+TypeScript path, both builds try `.ts`, `.tsx`, `.d.ts`, `.js` and `.jsx` in
+that order. A `.tsx` import prefers `.tsx` and `.jsx` within their respective
+pairs. The `.mts` and `.cts` families stay separate and can fall back to
+`.mjs` and `.cjs` respectively. A declaration file or an excluded source
+blocks fallback. This identifies a source relationship. It does not show
+that a runtime can load the written path.
+
 **Calls, route handlers and `extends`/`implements` references** resolve only
 to exactly one declaration:
 
@@ -177,17 +185,56 @@ to exactly one declaration:
 - a statically bound member of the caller's Java class;
 - a Java class of the same package.
 
-JavaScript and TypeScript named and namespace imports resolve to declarations
-exported under the requested name. For named re-exports through relative
-imports or local aliases, the resolver follows up to 16 explicit forwards to
-the declaration. Missing or excluded modules, cycles, conflicting names and
-type-only forwards leave the call unresolved. Wildcard, default and namespace
-re-exports remain module-level dependencies, and local export lists are
-recognized for unchanged names. CommonJS `exports.f = f` and shorthand
-`module.exports = { f }` still provide named declarations.
+JavaScript and TypeScript imports resolve under the exported name. For
+example, `export { run as launch }` exposes `launch`, while `run` stays
+local unless separately exported. The default analyzer also recognizes a
+named default function or class and a simple `export default run;` ending
+with a semicolon or the end of the file. It follows up to 16
+forwards, including `export { default as start } from './worker'` and a
+name imported and then exported through a local list. A namespace forward
+such as `export * as jobs from './worker'` lets an importer call
+`jobs.run()` if `run` is public. A file containing only
+`export * from './worker'`, comments and whitespace passes through named
+exports. A default export never passes through that star.
 
-**What never resolves:** names bound as parameters or locals of the caller or
-of any enclosing function, names a file both imports and declares, reassigned
+For several stars, or one mixed with other statements, the default analyzer
+checks the explicit names of every source. It follows a name when exactly
+one source exports it and the forwarding file has no explicit override.
+Even a numeric constant can make a name ambiguous. This check is limited
+to 16 stars and 512 export statements per file. It recognizes simple
+named functions and classes, single semicolon-terminated integer constants
+and individual named forwards. Unsupported exports, further stars inside
+these sources and missing or excluded files stop this inference. The
+single-statement wrapper rule above still supports chains.
+
+Cycles, conflicting names and type-only bindings leave a runtime call
+unresolved. Type-only imports still provide evidence for type relationships.
+A computed default expression is unresolved.
+CommonJS `exports.f = f` and shorthand `module.exports = { f }` still
+provide named declarations.
+
+Call sites include template substitutions, spread arguments and parameter
+defaults, including flat object or array parameter defaults. An assignment
+to a known parameter shadows an outer function of the same name. Hoisted
+helpers can follow a line ending with a simple return statement.
+Plain template text, comments and string contents are masked.
+The default analyzer distinguishes inline TypeScript object return types
+from function bodies and loop bindings from the functions they call.
+The default analyzer can link a nested function declaration at a clear
+statement boundary, including inside a loop or conditional block. Calls
+before the declaration and in nested closures can see the function within
+that block. Sibling blocks and callers after its closing brace cannot.
+The name must be unique in the enclosing function and free of assignments
+or shadowing. Function expressions remain unresolved.
+
+A local declaration such as `const render = ...` can shadow a function
+inside one caller. It does not change the module binding seen by another
+caller. TypeScript constraints such as `T extends Key = Key` also leave
+the value namespace intact. A plain assignment inside a closure can
+still change the outer binding and prevents a confident link.
+
+**What never resolves:** names bound as parameters or other locals of the caller
+or an enclosing function, names a file both imports and declares, reassigned
 module-level bindings, calls on `this`/`self` or on expressions, and names
 inside Rust inline `mod` blocks (except `crate::` paths). A call directly on
 `this`, `self`, `cls` or `super` is stored without a target, so that

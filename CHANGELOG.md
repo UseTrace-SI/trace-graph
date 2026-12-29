@@ -13,6 +13,36 @@ bundle's.
 
 ### Added
 
+- **JavaScript module exports and parameters.** The default analyzer
+  can follow a unique name through several wildcard exports when every
+  source has a known export list. It checks constants for ambiguity,
+  refreshes unchanged callers, and uses the committed files for revision
+  comparisons. It recognizes flat destructured parameter defaults,
+  assignments to parameters and nested helpers after simple returns.
+
+- **Local JavaScript helpers and generated modules.** The default analyzer
+  resolves a unique nested function inside its declaring block. It now
+  distinguishes local initializers and TypeScript type defaults from
+  writes that change an outer binding. Both
+  builds can follow explicit relative TypeScript paths to JavaScript
+  implementations when a higher-priority source or declaration is absent.
+  Excluded paths stop the lookup. The next analysis rebuilds cached
+  indexes with `inventory-v25` or `treesitter-v12`.
+
+- **JavaScript and TypeScript calls.** The default analyzer finds calls in
+  template expressions, parameter defaults, spreads and functions with
+  inline object return types. Loop iterables retain their original bindings.
+  Unique nested function declarations can resolve within their scope.
+  Namespace forwards and files containing a single export-star statement
+  preserve named exports. The analyzer version change rebuilds existing
+  indexes on the next analysis.
+
+- **JavaScript and TypeScript exports.** The default analyzer follows
+  explicit local aliases, named defaults and imported names exported again
+  through a local list. Type-only imports can still explain a type
+  relationship without creating a runtime call. Refreshing an exporter
+  updates links from unchanged files.
+
 - **Go workspaces.** The default analyzer uses the root `go.work` to choose
   local modules for call targets and relevant tests. Review evidence and
   `tests --base` now check nested modules in each commit, including when

@@ -43,7 +43,8 @@ type observation struct {
 // be stored leaves no partial rows behind. The first recording error is kept
 // and later observations are ignored.
 type fileBatch struct {
-	rel string
+	rel       string
+	jsExports string // complete explicit names for supported ES modules, empty when uncertain
 	// namespace scopes the symbols and relation targets recorded next.
 	namespace      string
 	moduleOverride *string

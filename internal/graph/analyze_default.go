@@ -9,12 +9,36 @@ import (
 	"go/printer"
 	"go/token"
 	"go/types"
+	"io"
+	"os"
 	pathpkg "path"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 )
+
+func moduleName(repo string) string {
+	anchor, err := os.OpenRoot(repo)
+	if err != nil {
+		return ""
+	}
+	defer anchor.Close()
+	f, err := openRegularSource(anchor, "go.mod")
+	if err != nil || f == nil {
+		return ""
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	if err != nil {
+		return ""
+	}
+	return moduleFromText(data)
+}
+
+// Mask quoted literals and comments while preserving byte offsets and lines.
+// Inventory matches can then never be declarations pasted into documentation.
+func maskInventory(lang, src string) string { return maskSource(lang, src, false) }
 
 // langExts maps supported source extensions to languages. Configuration
 // formats such as YAML are not sources: code-shaped regular expressions
@@ -95,7 +119,7 @@ var symbolPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^\s*\(?defn-?\s+([A-Za-z_][A-Za-z0-9_-]*)`),
 }
 
-const analyzerVersion = "inventory-v21"
+const analyzerVersion = "inventory-v25"
 
 func supportedFile(ext string) bool { _, ok := langExts[ext]; return ok }
 

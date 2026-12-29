@@ -16,15 +16,8 @@ import (
 
 // lexLocalContainer marks declarations nested inside a function (and symbols
 // of analyzers without containers): they are neither module-level nor
-// members, so they are never resolution targets.
+// members. Nested JS declarations need an exact, same-file scope match.
 const lexLocalContainer = "<local>"
-
-func lastPathSegment(path string) string {
-	if i := strings.LastIndex(path, "::"); i >= 0 {
-		return path[i+2:]
-	}
-	return path
-}
 
 func splitRustPath(path string) (string, string) {
 	if i := strings.LastIndex(path, "::"); i >= 0 {
@@ -59,15 +52,37 @@ const (
 
 type lexSource struct {
 	orig, mask string
-	lines      []int       // byte offset of each line start
-	literals   map[int]int // string literal start offset -> end offset
-	braces     map[int]int // '{' offset -> offset just past its '}'
-	code       string      // mask with string literals shown as x
+	callMask   string              // optional code with template expressions visible
+	lines      []int               // byte offset of each line start
+	literals   map[int]int         // string literal start offset -> end offset
+	braces     map[int]int         // '{' offset -> offset just past its '}'
+	code       string              // mask with string literals shown as x
+	exports    map[string][]string // default analyzer: local ES binding to its explicit public names
 }
 
 func newLexSource(lang, src string) *lexSource {
-	mask, literals := maskSpans(lang, src, false, true)
+	return lexSourceFor(lang, src, false)
+}
+
+func lexSourceFor(lang, src string, expressions bool) *lexSource {
+	expressions = expressions && (lang == "javascript" || lang == "typescript") && strings.Contains(src, "${")
+	mask, literals := scanSpans(lang, src, false, true, expressions)
 	s := &lexSource{orig: src, mask: mask, lines: []int{0}, literals: literals}
+	if expressions {
+		s.callMask = mask
+		static := []byte(mask)
+		for start, end := range literals {
+			if src[start] == '`' {
+				for i := start; i < end; i++ {
+					if static[i] != '\n' && static[i] != '\r' {
+						static[i] = ' '
+					}
+				}
+			}
+		}
+		mask = string(static)
+		s.mask = mask
+	}
 	for i := 0; i < len(src); i++ {
 		if src[i] == '\n' {
 			s.lines = append(s.lines, i+1)
@@ -107,19 +122,6 @@ func (s *lexSource) closeBrace(open int) int {
 		return end
 	}
 	return -1
-}
-
-// codeLine returns a 1-based line with comments masked and string literals
-// shown as x.
-func (s *lexSource) codeLine(line int) string {
-	if line < 1 || line > len(s.lines) {
-		return ""
-	}
-	start, end := s.lines[line-1], len(s.code)
-	if line < len(s.lines) {
-		end = s.lines[line] - 1
-	}
-	return s.code[start:end]
 }
 
 // position returns the 1-based line and column of a byte offset.
@@ -864,6 +866,16 @@ func (s *lexSource) lineText(line int) string {
 	return s.mask[start:end]
 }
 
+var jsStarWrapper = regexp.MustCompile(`^\s*export\s*\*\s*from\s*(x+)\s*;?\s*$`)
+
+// A single export-star statement with no other code cannot hide an
+// override or a conflicting star. Verify that the operand is one quoted
+// literal, not an identifier with the same shape in the masked source.
+func jsPureStar(s *lexSource) bool {
+	m := jsStarWrapper.FindStringSubmatchIndex(s.code)
+	return m != nil && s.literals[m[2]] == m[3] && (s.orig[m[2]] == '"' || s.orig[m[2]] == '\'')
+}
+
 // writeLexRelations records imports and routes. enclosing names the function
 // that contains an offset, or returns empty strings at module scope; local
 // (nil when unknown) reports a name bound by a function enclosing an offset.
@@ -872,14 +884,41 @@ func writeLexRelations(lang, repo, rel string, s *lexSource, out *fileBatch, enc
 	if lang == "" {
 		return
 	}
-	for _, imp := range extractImports(lang, s) {
+	imports := extractImports(lang, s)
+	if s.exports != nil && len(imports) == 1 && imports[0].kind == "reexport" &&
+		imports[0].local == "" && imports[0].imported == "" && jsPureStar(s) {
+		imports[0].kind = "reexport-star"
+	} else if s.exports != nil {
+		out.jsExports = jsExportNames(s, imports)
+	}
+	exportedImports := map[string]int{}
+	if len(s.exports) > 0 {
+		for _, imp := range imports {
+			if imp.kind != "reexport" && imp.kind != "reexport-type" && len(s.exports[imp.local]) > 0 {
+				exportedImports[imp.local]++
+			}
+		}
+	}
+	for _, imp := range imports {
 		line, column := s.position(imp.offset)
 		to := imp.imported
 		if to == "" || imp.kind == "default" {
 			to = imp.specifier
 		}
 		id := rel + "#import:" + strconv.Itoa(line) + ":" + strconv.Itoa(column) + ":" + imp.kind + ":" + imp.local + ":" + imp.imported
-		out.relation(id, "", rel, to, "import", line, strings.Join([]string{"leximport", lang, imp.specifier, imp.imported, imp.local, imp.kind}, "\x1f"))
+		hint := []string{"leximport", lang, imp.specifier, imp.imported, imp.local, imp.kind}
+		if s.exports != nil && imp.local != "" && (imp.kind == "named" || imp.kind == "default" || imp.kind == "namespace") {
+			// Keep type-only bindings for type relationships. An import
+			// followed by a local export list is also an explicit forward.
+			var aliases []string
+			if exportedImports[imp.local] == 1 {
+				aliases = s.exports[imp.local]
+			}
+			if imp.typeOnly || len(aliases) > 0 {
+				hint = append(hint, strconv.FormatBool(imp.typeOnly), strings.Join(aliases, ","))
+			}
+		}
+		out.relation(id, "", rel, to, "import", line, strings.Join(hint, "\x1f"))
 	}
 	for _, route := range extractRoutes(lang, s) {
 		line, column := s.position(route.offset)
