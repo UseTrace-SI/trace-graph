@@ -31,9 +31,9 @@ type lexDecl struct {
 	exported              bool // JavaScript/TypeScript module export
 	supers                []lexSuper
 	locals                map[string]bool
-	nested                bool           // direct function declaration in a JS function body
-	helpers               map[string]int // local name -> unique nested declaration line
-	bodyDepth             int            // brace depth before the body opens
+	helperBlock           int                 // opening brace of a nested JS declaration's scope, zero if ineligible
+	helpers               map[string]*lexDecl // local name -> unique nested declaration
+	bodyDepth             int                 // brace depth before the body opens
 	id                    string
 }
 
@@ -212,12 +212,63 @@ func lexContent(s *lexSource, hashText string, d *lexDecl) []byte {
 	return []byte(strings.Join(strings.Fields(hashText[d.offset:end]), " "))
 }
 
+// Check a clear statement boundary. A semicolon-free call on the previous
+// line qualifies, but a condition such as "if (ok)" or an assignment to a
+// named function expression must not introduce a new binding.
+func jsDeclarationBoundary(s *lexSource, offset int) bool {
+	before := strings.TrimRight(s.code[:offset], " \t\r\n")
+	if len(before) == 0 {
+		return false
+	}
+	switch before[len(before)-1] {
+	case '{', ';', '}':
+		return true
+	case ')':
+		if !strings.Contains(s.code[len(before):offset], "\n") {
+			return false
+		}
+		start := strings.LastIndexByte(before, '\n') + 1
+		name, end := s.identAt(start)
+		if name == "" || lexKeywords["javascript"][name] {
+			return false
+		}
+		open := s.skipSpace(end)
+		return open < len(before) && s.mask[open] == '(' && s.matching(open, lexStatementLimit) == len(before)
+	}
+	return false
+}
+
+// enclosingBrace tracks the actual block at successive declaration offsets.
+// Depth alone cannot distinguish sibling branches. Use the declaration mask
+// so quoted braces and template substitutions cannot change the block.
+func enclosingBrace(s *lexSource) func(int) int {
+	var stack []int
+	next := 0
+	return func(offset int) int {
+		for ; next < offset; next++ {
+			switch s.mask[next] {
+			case '{':
+				stack = append(stack, next)
+			case '}':
+				if len(stack) > 0 {
+					stack = stack[:len(stack)-1]
+				}
+			}
+		}
+		if len(stack) == 0 {
+			return -1
+		}
+		return stack[len(stack)-1]
+	}
+}
+
 // lexDeclarations finds declarations line by line. Member patterns apply
 // only directly inside a class/impl body; a declaration inside a function
 // body is local. Bodies nest or are disjoint, so the enclosing bodies of the
 // current line form a stack and the whole scan stays linear.
 func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 	depths := lineDepths(s)
+	blockAt := enclosingBrace(s)
 	var decls, scopes, open []*lexDecl
 	seen := map[string]bool{}
 	push := func(d *lexDecl) {
@@ -311,11 +362,11 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 				}
 				if enclosing != nil && enclosing.callable && (scope == nil || enclosing.bodyStart > scope.bodyStart) {
 					d.container, d.static = lexLocalContainer, false
-					if p.re == jsPatterns[0].re && depths[line-1] == enclosing.bodyDepth+1 {
-						// Reject named function expressions and block-scoped
-						// declarations. Only accept a clear statement boundary.
-						before := strings.TrimRight(s.code[:segStart], " \t\r\n")
-						d.nested = len(before) > 0 && strings.IndexByte("{;}", before[len(before)-1]) >= 0
+					if p.re == jsPatterns[0].re && jsDeclarationBoundary(s, segStart) {
+						open := blockAt(segStart)
+						if close := s.closeBrace(open); open >= enclosing.bodyStart && close > segStart && close <= enclosing.bodyEnd {
+							d.helperBlock = open
+						}
 					}
 				}
 				if lang == "python" {
@@ -397,10 +448,10 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 			}
 		}
 	}
-	assigned := lexAssignments(lang, s)
+	assigned := lexAssignments(lang, s, decls)
 	for _, d := range decls {
-		if d.nested && len(assigned[d.name]) != 0 {
-			d.nested = false
+		if d.helperBlock != 0 && len(assigned[d.name]) != 0 {
+			d.helperBlock = 0
 		}
 		if (d.callable || d.scope && s.exports != nil) && d.container == "" {
 			for _, line := range assigned[d.name] {
@@ -435,16 +486,53 @@ var lexAssignmentPatterns = map[string]*regexp.Regexp{
 	"python":     regexp.MustCompile(`(?m)^([A-Za-z_]\w*)\s*(?::[^=\n]+)?=[^=]`),
 }
 
-// lexAssignments maps each assigned name to the lines assigning it, in one
-// pass over the file (JavaScript/TypeScript anywhere, Python at module level).
-func lexAssignments(lang string, s *lexSource) map[string][]int {
+// previousJSWord returns a standalone word immediately before a binding.
+// The caller supplies masked code, so a comment counts as whitespace.
+func previousJSWord(code string, offset int) string {
+	head := strings.TrimRight(code[:offset], " \n\r\t")
+	i := len(head)
+	for i > 0 && lexIdentByte(head[i-1], true) {
+		i--
+	}
+	if i > 0 && head[i-1] == '.' {
+		return ""
+	}
+	return head[i:]
+}
+
+// lexAssignments maps each assigned name to the lines assigning it. Plain
+// writes inside closures can modify a module binding, whereas initializers
+// of local declarations only bind the local name.
+func lexAssignments(lang string, s *lexSource, decls []*lexDecl) map[string][]int {
 	assigned := map[string][]int{}
 	if pattern := lexAssignmentPatterns[lang]; pattern != nil {
 		code := s.mask
 		if s.callMask != "" {
 			code = s.callMask
 		}
+		var scopeAt func(int) []*lexDecl
+		if lang == "javascript" || lang == "typescript" {
+			var functions []*lexDecl
+			for _, d := range decls {
+				if d.callable && d.bodyStart >= 0 {
+					functions = append(functions, d)
+				}
+			}
+			scopeAt = lexSweep(functions, func(d *lexDecl) int { return d.bodyStart })
+		}
 		for _, m := range pattern.FindAllStringSubmatchIndex(code, -1) {
+			if scopeAt != nil {
+				switch previousJSWord(code, m[2]) {
+				case "const", "let", "var":
+					if len(scopeAt(m[2])) != 0 {
+						continue
+					}
+				case "extends":
+					if lang == "typescript" {
+						continue // type parameter constraint, e.g. T extends Key = Key
+					}
+				}
+			}
 			line, _ := s.position(m[2])
 			assigned[code[m[2]:m[3]]] = append(assigned[code[m[2]:m[3]]], line)
 		}
@@ -920,8 +1008,8 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 				for i := len(chain) - 1; i >= 0; i-- {
 					scope := chain[i]
 					if scope.locals[name] {
-						if line := scope.helpers[name]; line > 0 && start > scope.bodyStart {
-							hint = "lexnested\x1f" + strconv.Itoa(line)
+						if helper := scope.helpers[name]; helper != nil && start > helper.helperBlock && start < s.closeBrace(helper.helperBlock) {
+							hint = "lexnested\x1f" + strconv.Itoa(helper.line)
 						}
 						break
 					}
@@ -1035,7 +1123,7 @@ func lexAssignLocals(lang string, s *lexSource, callables []*lexDecl) {
 	for _, d := range callables {
 		d.locals = map[string]bool{}
 		d.helpers = nil
-		if d.nested && !d.skipped {
+		if d.helperBlock != 0 && !d.skipped {
 			declarations[d.paramStart] = d
 		}
 		d.initializers = nil
@@ -1078,9 +1166,9 @@ func lexAssignLocals(lang string, s *lexSource, callables []*lexDecl) {
 				// parameter, second declaration or other local wins a veto.
 				if helper := declarations[m[3]]; helper != nil && helper.name == word && !owner.locals[word] {
 					if owner.helpers == nil {
-						owner.helpers = map[string]int{}
+						owner.helpers = map[string]*lexDecl{}
 					}
-					owner.helpers[word] = helper.line
+					owner.helpers[word] = helper
 				} else {
 					delete(owner.helpers, word)
 				}

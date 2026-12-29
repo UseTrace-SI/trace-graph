@@ -95,11 +95,19 @@ func collectTSAliases(ctx context.Context, sources map[string]bool, inventory ts
 			fmt.Fprintf(hash, "%s\x00%x\n", name, record.digest)
 		}
 	}
-	if active {
-		// An excluded file can shadow a lower-priority fallback. Track file
-		// names as well as config bytes when reusing working-tree edges.
+	if len(dirs) != 0 {
+		// Excluded or unindexed sources can block a lower-priority file
+		// even with no paths configuration. Indexed source changes already
+		// trigger resolution. Aliases can additionally target arbitrary paths.
 		fmt.Fprintf(hash, "%x\n", sha256.Sum256(inventory.policy))
-		for _, name := range slices.Sorted(maps.Keys(inventory.files)) {
+		var shadows []string
+		for name := range inventory.files {
+			if active || (!sources[name] && isTSModuleFile(name)) {
+				shadows = append(shadows, name)
+			}
+		}
+		slices.Sort(shadows)
+		for _, name := range shadows {
 			fmt.Fprintf(hash, "%s\x00%t\n", name, inventory.files[name])
 		}
 	}
@@ -370,25 +378,32 @@ func (o *tsPathOptions) match(specifier string) ([]string, string) {
 	return targets, wildcard
 }
 
+// tsSubstitutions orders sources and declaration shadows for explicit
+// extensions. Keep the ESM and CommonJS families separate.
+func tsSubstitutions(target string) []string {
+	ext := path.Ext(target)
+	base := strings.TrimSuffix(target, ext)
+	switch ext {
+	case ".ts", ".js":
+		return tsAliasExtensions(base)
+	case ".tsx", ".jsx":
+		return []string{base + ".tsx", base + ".ts", base + ".d.ts", base + ".jsx", base + ".js"}
+	case ".mjs", ".mts":
+		return []string{base + ".mts", base + ".d.mts", base + ".mjs"}
+	case ".cjs", ".cts":
+		return []string{base + ".cts", base + ".d.cts", base + ".cjs"}
+	}
+	return nil
+}
+
 // tsAliasFile returns found for a known shadow as well as a usable module.
 // A shadow must stop fallback to a misleading lower-priority target.
 func (r *lexResolver) tsAliasFile(target string) (file string, found bool) {
 	if isTSDeclaration(target) {
 		return "", true
 	}
-	ext := path.Ext(target)
-	base := strings.TrimSuffix(target, ext)
-	var candidates []string
-	switch ext {
-	case ".ts", ".js":
-		candidates = tsAliasExtensions(base)
-	case ".tsx", ".jsx":
-		candidates = []string{base + ".tsx", base + ".ts", base + ".d.ts", base + ".jsx", base + ".js"}
-	case ".mjs", ".mts":
-		candidates = []string{base + ".mts", base + ".d.mts", base + ".mjs"}
-	case ".cjs", ".cts":
-		candidates = []string{base + ".cts", base + ".d.cts", base + ".cjs"}
-	default:
+	candidates := tsSubstitutions(target)
+	if candidates == nil {
 		if _, present := r.aliases.inventory.files[target]; present {
 			return "", true
 		}

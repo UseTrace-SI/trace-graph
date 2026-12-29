@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v23`) | Tree-sitter build (`treesitter-v11`) |
+| Language (extensions) | Default build (`inventory-v24`) | Tree-sitter build (`treesitter-v12`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -167,6 +167,14 @@ JSX text holding `)` or `}`, can hide such a declaration or implementation.
 Dependency package imports stay unresolved unless an explicit alias points to
 local source.
 
+A generated JavaScript file can still import `./worker.ts`. For a relative
+TypeScript path, both builds try `.ts`, `.tsx`, `.d.ts`, `.js` and `.jsx` in
+that order. A `.tsx` import prefers `.tsx` and `.jsx` within their respective
+pairs. The `.mts` and `.cts` families stay separate and can fall back to
+`.mjs` and `.cjs` respectively. A declaration file or an excluded source
+blocks fallback. This identifies a source relationship. It does not show
+that a runtime can load the written path.
+
 **Calls, route handlers and `extends`/`implements` references** resolve only
 to exactly one declaration:
 
@@ -201,10 +209,18 @@ Call sites include template substitutions, spread arguments and parameter
 defaults. Plain template text, comments and string contents are masked.
 The default analyzer distinguishes inline TypeScript object return types
 from function bodies and loop bindings from the functions they call.
-It can link a nested JavaScript or TypeScript function declared directly
-in an enclosing function body at a clear statement boundary. The name
-must be unique, visible in that body and free of assignments or shadowing.
-Block-local functions and function expressions remain unresolved.
+The default analyzer can link a nested function declaration at a clear
+statement boundary, including inside a loop or conditional block. Calls
+before the declaration and in nested closures can see the function within
+that block. Sibling blocks and callers after its closing brace cannot.
+The name must be unique in the enclosing function and free of assignments
+or shadowing. Function expressions remain unresolved.
+
+A local declaration such as `const render = ...` can shadow a function
+inside one caller. It does not change the module binding seen by another
+caller. TypeScript constraints such as `T extends Key = Key` also leave
+the value namespace intact. A plain assignment inside a closure can
+still change the outer binding and prevents a confident link.
 
 **What never resolves:** names bound as parameters or other locals of the caller
 or an enclosing function, names a file both imports and declares, reassigned

@@ -119,7 +119,7 @@ var symbolPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?m)^\s*\(?defn-?\s+([A-Za-z_][A-Za-z0-9_-]*)`),
 }
 
-const analyzerVersion = "inventory-v23"
+const analyzerVersion = "inventory-v24"
 
 func supportedFile(ext string) bool { _, ok := langExts[ext]; return ok }
 

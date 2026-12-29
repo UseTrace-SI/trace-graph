@@ -154,7 +154,7 @@ Platform coverage:
 
 ```sh
 CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
-./trace-graph capabilities     # "analyzer": "treesitter-v11"
+./trace-graph capabilities     # "analyzer": "treesitter-v12"
 ```
 
 This build links the Tree-sitter runtime and nine grammars (Go, Python,

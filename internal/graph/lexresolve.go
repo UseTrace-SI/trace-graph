@@ -554,6 +554,15 @@ func (r *lexResolver) jsModule(from, specifier string) string {
 	}
 	candidates := []string{base}
 	switch ext := pathpkg.Ext(base); ext {
+	case ".ts", ".tsx", ".mts", ".cts":
+		// A generated JS tree can retain .ts specifiers. Prefer its source
+		// when present and never jump over a declaration or excluded file.
+		if isTSDeclaration(base) {
+			return ""
+		}
+		if target, found := r.selectTSAliasFile(tsSubstitutions(base)); found {
+			return target
+		}
 	case ".js", ".jsx":
 		candidates = append(candidates, strings.TrimSuffix(base, ext)+".ts", strings.TrimSuffix(base, ext)+".tsx")
 	case ".mjs":

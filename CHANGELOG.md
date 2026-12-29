@@ -13,6 +13,15 @@ bundle's.
 
 ### Added
 
+- **Local JavaScript helpers and generated modules.** The default analyzer
+  resolves a unique nested function inside its declaring block. It now
+  distinguishes local initializers and TypeScript type defaults from
+  writes that change an outer binding. Both
+  builds can follow explicit relative TypeScript paths to JavaScript
+  implementations when a higher-priority source or declaration is absent.
+  Excluded paths stop the lookup. The next analysis rebuilds cached
+  indexes with `inventory-v24` or `treesitter-v12`.
+
 - **JavaScript and TypeScript calls.** The default analyzer finds calls in
   template expressions, parameter defaults, spreads and functions with
   inline object return types. Loop iterables retain their original bindings.
