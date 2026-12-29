@@ -13,6 +13,13 @@ bundle's.
 
 ### Added
 
+- **JavaScript module exports and parameters.** The default analyzer
+  can follow a unique name through several wildcard exports when every
+  source has a known export list. It checks constants for ambiguity,
+  refreshes unchanged callers, and uses the committed files for revision
+  comparisons. It recognizes flat destructured parameter defaults,
+  assignments to parameters and nested helpers after simple returns.
+
 - **Local JavaScript helpers and generated modules.** The default analyzer
   resolves a unique nested function inside its declaring block. It now
   distinguishes local initializers and TypeScript type defaults from
@@ -20,7 +27,7 @@ bundle's.
   builds can follow explicit relative TypeScript paths to JavaScript
   implementations when a higher-priority source or declaration is absent.
   Excluded paths stop the lookup. The next analysis rebuilds cached
-  indexes with `inventory-v24` or `treesitter-v12`.
+  indexes with `inventory-v25` or `treesitter-v12`.
 
 - **JavaScript and TypeScript calls.** The default analyzer finds calls in
   template expressions, parameter defaults, spreads and functions with

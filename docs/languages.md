@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v24`) | Tree-sitter build (`treesitter-v12`) |
+| Language (extensions) | Default build (`inventory-v25`) | Tree-sitter build (`treesitter-v12`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -197,16 +197,27 @@ such as `export * as jobs from './worker'` lets an importer call
 `export * from './worker'`, comments and whitespace passes through named
 exports. A default export never passes through that star.
 
-Missing or excluded modules, cycles, conflicting names and type-only
-bindings leave a runtime call unresolved. Type-only imports still provide
-evidence for type relationships. Multiple stars or a star mixed with other
-statements remain module-level dependencies. A computed default expression
-is unresolved.
+For several stars, or one mixed with other statements, the default analyzer
+checks the explicit names of every source. It follows a name when exactly
+one source exports it and the forwarding file has no explicit override.
+Even a numeric constant can make a name ambiguous. This check is limited
+to 16 stars and 512 export statements per file. It recognizes simple
+named functions and classes, single semicolon-terminated integer constants
+and individual named forwards. Unsupported exports, further stars inside
+these sources and missing or excluded files stop this inference. The
+single-statement wrapper rule above still supports chains.
+
+Cycles, conflicting names and type-only bindings leave a runtime call
+unresolved. Type-only imports still provide evidence for type relationships.
+A computed default expression is unresolved.
 CommonJS `exports.f = f` and shorthand `module.exports = { f }` still
 provide named declarations.
 
 Call sites include template substitutions, spread arguments and parameter
-defaults. Plain template text, comments and string contents are masked.
+defaults, including flat object or array parameter defaults. An assignment
+to a known parameter shadows an outer function of the same name. Hoisted
+helpers can follow a line ending with a simple return statement.
+Plain template text, comments and string contents are masked.
 The default analyzer distinguishes inline TypeScript object return types
 from function bodies and loop bindings from the functions they call.
 The default analyzer can link a nested function declaration at a clear

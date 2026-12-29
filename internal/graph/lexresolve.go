@@ -9,29 +9,33 @@ import (
 )
 
 func resolveLexical(ctx context.Context, tx *sql.Tx, repo string, aliases tsAliases) error {
-	rows, err := tx.QueryContext(ctx, "SELECT path FROM file_cache_v2 WHERE repo=?", repo)
+	rows, err := tx.QueryContext(ctx, `SELECT c.path, COALESCE(e.names,'')
+		FROM file_cache_v2 c LEFT JOIN js_export_names e ON e.repo=c.repo AND e.path=c.path
+		WHERE c.repo=?`, repo)
 	if err != nil {
 		return err
 	}
 	var paths []string
+	exports := jsExportIndex{}
 	for rows.Next() {
-		var path string
-		if err := rows.Scan(&path); err != nil {
+		var path, names string
+		if err := rows.Scan(&path, &names); err != nil {
 			rows.Close()
 			return err
 		}
 		paths = append(paths, path)
+		exports.add(path, names)
 	}
 	if err := closeRows(rows); err != nil {
 		return err
 	}
-	return resolveLexicalFiles(ctx, tx, repo, paths, aliases)
+	return resolveLexicalFiles(ctx, tx, repo, paths, aliases, exports)
 }
 
 // resolveLexicalFiles resolves imports, calls, routes and type relationships
 // using just the indexed files and symbols supplied for one generation.
 // Bare package names without an explicit path mapping stay unresolved.
-func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []string, aliases tsAliases) error {
+func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []string, aliases tsAliases, exports jsExportIndex) error {
 	r := &lexResolver{files: map[string]bool{}, suffixes: map[string][]string{}, names: map[string]map[string][]lexSymbol{}, ids: map[string]lexSymbol{}, bindings: map[string]map[string]lexBinding{}, aliases: aliases}
 	for _, path := range paths {
 		r.files[path] = true
@@ -49,6 +53,7 @@ func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []s
 	}
 	scope := scopedID(repo, "")
 	r.reexports = map[string]map[string][]lexReexport{}
+	r.exports = exports
 	for rows.Next() {
 		var sym lexSymbol
 		var namespace string
@@ -117,6 +122,10 @@ func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []s
 			continue
 		}
 		if fields[5] == "reexport-star" {
+			r.addExport(rel.file, "*", lexReexport{specifier: fields[2]})
+			continue
+		}
+		if fields[5] == "reexport" && fields[3] == "" && fields[4] == "" && exports[rel.file]["*"] {
 			r.addExport(rel.file, "*", lexReexport{specifier: fields[2]})
 			continue
 		}
@@ -326,6 +335,7 @@ type lexResolver struct {
 	bindings  map[string]map[string]lexBinding
 	bound     map[string]map[string]bool // names each file's imports bind
 	reexports map[string]map[string][]lexReexport
+	exports   jsExportIndex
 	aliases   tsAliases
 }
 
@@ -450,6 +460,10 @@ func (r *lexResolver) esTarget(module, name string) lexBinding {
 		}
 		links := r.reexports[module][name]
 		if len(links) == 0 {
+			if direct == "" && name != "default" && r.exports[module]["*"] {
+				module = r.starProvider(module, name)
+				continue
+			}
 			if r.bound[module][name] {
 				return lexBinding{}
 			}

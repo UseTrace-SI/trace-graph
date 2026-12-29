@@ -139,6 +139,9 @@ CREATE INDEX IF NOT EXISTS symbols_repo_file ON symbols(repo,file,line);
 CREATE INDEX IF NOT EXISTS symbols_repo_name ON symbols(repo,name);
 CREATE TABLE IF NOT EXISTS file_cache (path TEXT PRIMARY KEY, mtime INTEGER NOT NULL, size INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS file_cache_v2 (repo TEXT NOT NULL, path TEXT NOT NULL, digest TEXT NOT NULL, stat TEXT, PRIMARY KEY(repo,path));
+CREATE TABLE IF NOT EXISTS js_export_names (
+  repo TEXT NOT NULL, path TEXT NOT NULL, names TEXT NOT NULL, PRIMARY KEY(repo,path),
+  FOREIGN KEY(repo,path) REFERENCES file_cache_v2(repo,path) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS repo_state (repo TEXT PRIMARY KEY, indexed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS symbol_embeddings (symbol_id TEXT PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
   dim INTEGER NOT NULL, vector BLOB NOT NULL);

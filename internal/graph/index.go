@@ -236,6 +236,13 @@ func analyzeRepo(ctx context.Context, repo string, db *sql.DB) (Report, error) {
 		if _, err := tx.Exec("INSERT INTO file_cache_v2(repo,path,digest,stat) VALUES(?,?,?,?)", root, job.rel, job.digest, nullable(job.key)); err != nil {
 			return err
 		}
+		// This optional derived cache belongs to one file generation. Removing
+		// its parent cache entry also removes the export names.
+		if job.batch.jsExports != "" && job.batch.warning() == "" {
+			if _, err := tx.Exec("INSERT INTO js_export_names(repo,path,names) VALUES(?,?,?)", root, job.rel, job.batch.jsExports); err != nil {
+				return err
+			}
+		}
 		analyzed++
 		return nil
 	}

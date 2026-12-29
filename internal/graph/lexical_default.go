@@ -223,19 +223,28 @@ func jsDeclarationBoundary(s *lexSource, offset int) bool {
 	switch before[len(before)-1] {
 	case '{', ';', '}':
 		return true
-	case ')':
-		if !strings.Contains(s.code[len(before):offset], "\n") {
-			return false
-		}
-		start := strings.LastIndexByte(before, '\n') + 1
-		name, end := s.identAt(start)
-		if name == "" || lexKeywords["javascript"][name] {
-			return false
-		}
-		open := s.skipSpace(end)
-		return open < len(before) && s.mask[open] == '(' && s.matching(open, lexStatementLimit) == len(before)
 	}
-	return false
+	if !strings.Contains(s.code[len(before):offset], "\n") {
+		return false
+	}
+	// A complete return statement can precede a hoisted declaration.
+	// Do not cross an operator or mistake the operand for a binding.
+	start := strings.LastIndexByte(before, '\n') + 1
+	name, end := s.identAt(start)
+	if name == "return" {
+		if end == len(before) {
+			return true
+		}
+		name, end = s.identAt(end)
+		if name != "" && !lexKeywords["javascript"][name] && end == len(before) {
+			return true
+		}
+	}
+	if name == "" || lexKeywords["javascript"][name] {
+		return false
+	}
+	open := s.skipSpace(end)
+	return open < len(before) && s.mask[open] == '(' && s.matching(open, lexStatementLimit) == len(before)
 }
 
 // enclosingBrace tracks the actual block at successive declaration offsets.
@@ -520,16 +529,27 @@ func lexAssignments(lang string, s *lexSource, decls []*lexDecl) map[string][]in
 			}
 			scopeAt = lexSweep(functions, func(d *lexDecl) int { return d.bodyStart })
 		}
+		parameters := map[*lexDecl]map[string]bool{}
 		for _, m := range pattern.FindAllStringSubmatchIndex(code, -1) {
 			if scopeAt != nil {
+				scope := scopeAt(m[2])
 				switch previousJSWord(code, m[2]) {
 				case "const", "let", "var":
-					if len(scopeAt(m[2])) != 0 {
+					if len(scope) != 0 {
 						continue
 					}
 				case "extends":
 					if lang == "typescript" {
 						continue // type parameter constraint, e.g. T extends Key = Key
+					}
+				}
+				if len(scope) != 0 {
+					owner := scope[len(scope)-1]
+					if _, ok := parameters[owner]; !ok {
+						parameters[owner] = jsSimpleParameters(s, owner)
+					}
+					if parameters[owner][code[m[2]:m[3]]] {
+						continue // writing to a parameter cannot reassign a module function
 					}
 				}
 			}
@@ -1133,6 +1153,14 @@ func lexAssignLocals(lang string, s *lexSource, callables []*lexDecl) {
 				at := d.paramStart + open + 1
 				for _, param := range splitTopLevel(s.mask[at : close-1]) {
 					if (lang == "javascript" || lang == "typescript") && close <= d.bodyStart {
+						if fields, defaults, ok := jsDestructuredParameter(s, at, param); ok {
+							for _, field := range fields {
+								d.locals[field] = true
+							}
+							d.initializers = append(d.initializers, defaults...)
+							at += len(param) + 1
+							continue
+						}
 						if eq := jsParameterDefault(param); eq >= 0 {
 							d.initializers = append(d.initializers, [2]int{at + eq, at + len(param)})
 						}

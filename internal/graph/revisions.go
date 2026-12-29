@@ -564,6 +564,7 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, dep
 	}
 	inventory := make(map[string]bool, len(selected.entries))
 	configs := map[string]revisionEntry{}
+	exports := jsExportIndex{}
 	for _, entry := range selected.entries {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -604,6 +605,9 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, dep
 		if err := writer.flush(p.root, batch); err != nil {
 			return stats, err
 		}
+		if batch.warning() == "" {
+			exports.add(entry.file, batch.jsExports)
+		}
 		stats.Files++
 		stats.SourceBytes += entry.size
 		stats.sources = append(stats.sources, revisionSource{file: entry.file, extension: strings.ToLower(path.Ext(entry.file)), hash: fmt.Sprintf("%x", sha256.Sum256(data))})
@@ -634,7 +638,7 @@ func (p *RevisionPair) analyze(ctx context.Context, side string, db *sql.DB, dep
 	if err != nil {
 		return stats, fmt.Errorf("reading committed TypeScript path mappings: %w", err)
 	}
-	if err := resolveLexicalFiles(ctx, tx, p.root, paths, aliases); err != nil {
+	if err := resolveLexicalFiles(ctx, tx, p.root, paths, aliases, exports); err != nil {
 		return stats, fmt.Errorf("resolving committed imports and lexical calls: %w", err)
 	}
 	if reviewCalls {

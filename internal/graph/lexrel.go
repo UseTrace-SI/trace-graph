@@ -888,6 +888,8 @@ func writeLexRelations(lang, repo, rel string, s *lexSource, out *fileBatch, enc
 	if s.exports != nil && len(imports) == 1 && imports[0].kind == "reexport" &&
 		imports[0].local == "" && imports[0].imported == "" && jsPureStar(s) {
 		imports[0].kind = "reexport-star"
+	} else if s.exports != nil {
+		out.jsExports = jsExportNames(s, imports)
 	}
 	exportedImports := map[string]int{}
 	if len(s.exports) > 0 {

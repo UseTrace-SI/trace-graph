@@ -56,7 +56,7 @@ trace-graph version
 
 To pin a published bundle, pass its version to the installer. This example
 uses 0.0.3. The workspace support described below requires a build whose
-`trace-graph capabilities` reports `inventory-v24`.
+`trace-graph capabilities` reports `inventory-v25`.
 The [language guide](docs/languages.md) covers JavaScript and TypeScript
 calls in templates and defaults, block-local helpers, generated JavaScript
 that imports TypeScript paths and forwarded exports.
@@ -94,7 +94,7 @@ CGO_ENABLED=1 go build -tags treesitter -o trace-graph ./cmd/trace-graph
 This needs a C compiler, because the Tree-sitter grammars are C. The two
 builds are different analyzers, not a superset of each other:
 
-| | Default build (`inventory-v24`) | `-tags treesitter` (`treesitter-v12`) |
+| | Default build (`inventory-v25`) | `-tags treesitter` (`treesitter-v12`) |
 | --- | --- | --- |
 | Toolchain | pure Go | cgo and a C compiler |
 | Languages | 34 (see below) | Go, Python, JavaScript, TypeScript, Rust, Java, C, C++, Ruby |

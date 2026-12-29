@@ -201,7 +201,12 @@ change source files.
 Within schema 6, the table `stored_calls` was added without a new number: an
 older binary ignores it and still keeps it correct when it rewrites a file.
 
-A new analyzer version (`inventory-v24`, `treesitter-v12`) triggers one full
+The default JavaScript analyzer caches the public names of modules whose
+exports it can enumerate. Cached names belong to the same file generation
+as the source digest. Replacing or removing a file also removes its names.
+Commit comparisons collect names directly from committed files in memory.
+
+A new analyzer version (`inventory-v25`, `treesitter-v12`) triggers one full
 re-analysis. Existing data is kept until that refresh succeeds.
 
 ## Limits
