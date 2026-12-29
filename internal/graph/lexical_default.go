@@ -14,23 +14,26 @@ import (
 // source), so a symbol's source hash covers its body and calls are
 // attributed to the innermost enclosing function. Calls, imports, routes and
 // type relationships are written with hints that the repository-wide pass in
-// lexresolve.go resolves. A call whose name (or qualifier) is a parameter or
-// local of the calling function is marked local and never resolved.
+// lexresolve.go resolves. Local bindings never fall through to a module
+// symbol. A unique nested JS function can be identified in its own scope.
 
 type lexDecl struct {
 	name, kind, container string
 	signature             string
 	line, endLine         int
-	offset                int // start of the declaration line
-	paramStart            int // offset just past the declared name
-	bodyStart, bodyEnd    int // body byte range; bodyStart < 0 when bodyless
+	offset                int      // start of the declaration line
+	paramStart            int      // offset just past the declared name
+	initializers          [][2]int // JavaScript parameter default expressions
+	bodyStart, bodyEnd    int      // body byte range; bodyStart < 0 when bodyless
 	callable, scope       bool
 	static                bool // statically bound member
 	skipped               bool // a test that does not run
 	exported              bool // JavaScript/TypeScript module export
 	supers                []lexSuper
 	locals                map[string]bool
-	bodyDepth             int // brace depth before the body opens
+	nested                bool           // direct function declaration in a JS function body
+	helpers               map[string]int // local name -> unique nested declaration line
+	bodyDepth             int            // brace depth before the body opens
 	id                    string
 }
 
@@ -120,7 +123,7 @@ func wordSet(words string) map[string]bool {
 func lexDeclarationLanguage(lang string) bool { _, ok := lexPatterns[lang]; return ok }
 
 func analyzeLexicalFile(lang, repo, rel, src string, out *fileBatch) (int, error) {
-	s := newLexSource(lang, src)
+	s := lexSourceFor(lang, src, true)
 	decls := lexDeclarations(lang, s)
 	if IsJSTestFile(rel) {
 		decls = addJSTestDeclarations(lang, s, decls)
@@ -240,7 +243,8 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 				continue
 			}
 			if m := rustImpl.FindStringSubmatch(text); m != nil {
-				impl := &lexDecl{name: lastPathSegment(m[2]), kind: "impl", offset: start, line: line, scope: true}
+				_, typeName := splitRustPath(m[2])
+				impl := &lexDecl{name: typeName, kind: "impl", offset: start, line: line, scope: true}
 				lexBody(lang, s, impl, start+len(m[0]))
 				if m[1] != "" {
 					qualifier, name := splitRustPath(m[1])
@@ -307,6 +311,12 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 				}
 				if enclosing != nil && enclosing.callable && (scope == nil || enclosing.bodyStart > scope.bodyStart) {
 					d.container, d.static = lexLocalContainer, false
+					if p.re == jsPatterns[0].re && depths[line-1] == enclosing.bodyDepth+1 {
+						// Reject named function expressions and block-scoped
+						// declarations. Only accept a clear statement boundary.
+						before := strings.TrimRight(s.code[:segStart], " \t\r\n")
+						d.nested = len(before) > 0 && strings.IndexByte("{;}", before[len(before)-1]) >= 0
+					}
 				}
 				if lang == "python" {
 					pyBody(s, d, line)
@@ -389,6 +399,9 @@ func lexDeclarations(lang string, s *lexSource) []*lexDecl {
 	}
 	assigned := lexAssignments(lang, s)
 	for _, d := range decls {
+		if d.nested && len(assigned[d.name]) != 0 {
+			d.nested = false
+		}
 		if (d.callable || d.scope && s.exports != nil) && d.container == "" {
 			for _, line := range assigned[d.name] {
 				if line != d.line {
@@ -427,9 +440,13 @@ var lexAssignmentPatterns = map[string]*regexp.Regexp{
 func lexAssignments(lang string, s *lexSource) map[string][]int {
 	assigned := map[string][]int{}
 	if pattern := lexAssignmentPatterns[lang]; pattern != nil {
-		for _, m := range pattern.FindAllStringSubmatchIndex(s.mask, -1) {
+		code := s.mask
+		if s.callMask != "" {
+			code = s.callMask
+		}
+		for _, m := range pattern.FindAllStringSubmatchIndex(code, -1) {
 			line, _ := s.position(m[2])
-			assigned[s.mask[m[2]:m[3]]] = append(assigned[s.mask[m[2]:m[3]]], line)
+			assigned[code[m[2]:m[3]]] = append(assigned[code[m[2]:m[3]]], line)
 		}
 	}
 	return assigned
@@ -633,6 +650,7 @@ func lexBalanced(code string) bool {
 func lexBody(lang string, s *lexSource, d *lexDecl, from int) {
 	d.bodyStart, d.bodyEnd, d.endLine = -1, -1, d.line
 	parens, arrow := 0, -1
+	typed := false
 	for i := from; i < len(s.mask) && i-from < lexStatementLimit; i++ {
 		c := s.mask[i]
 		switch {
@@ -641,6 +659,8 @@ func lexBody(lang string, s *lexSource, d *lexDecl, from int) {
 		case c == ')' || c == ']':
 			parens--
 		case parens > 0:
+		case c == ':' && d.callable && lang == "typescript" && arrow < 0:
+			typed = true
 		case c == '=' && i+1 < len(s.mask) && s.mask[i+1] == '>':
 			arrow = i + 2
 			i++
@@ -648,6 +668,16 @@ func lexBody(lang string, s *lexSource, d *lexDecl, from int) {
 			end := s.closeBrace(i)
 			if end < 0 {
 				return
+			}
+			// A return annotation may itself contain object types, e.g.
+			// Promise<{ value: T } | { error: string }>. Skip only braces
+			// where a type is expected. Quoted literal types count as values.
+			if typed && arrow < 0 {
+				prefix := strings.TrimRight(s.code[from:i], " \t\r\n")
+				if len(prefix) > 0 && strings.IndexByte(":<,|&?", prefix[len(prefix)-1]) >= 0 {
+					i = end - 1
+					continue
+				}
 			}
 			d.bodyStart, d.bodyEnd = i, end
 			d.endLine, _ = s.position(end - 1)
@@ -676,6 +706,19 @@ var (
 	lexContinuationSuffixes = []string{",", "(", "[", "=", "|", "&", "<", ":", "=>", "->", "+", "-", "*", ".", "?", "extends", "implements", "throws"}
 	lexContinuationPrefixes = []string{"{", "|", "&", ".", "?", ":", "=>", "->", "where", "throws", "extends", "implements", ")", ">", ",", "+", "-", "="}
 )
+
+// codeLine returns a 1-based line with comments masked and string literals
+// shown as x.
+func (s *lexSource) codeLine(line int) string {
+	if line < 1 || line > len(s.lines) {
+		return ""
+	}
+	start, end := s.lines[line-1], len(s.code)
+	if line < len(s.lines) {
+		end = s.lines[line] - 1
+	}
+	return s.code[start:end]
+}
 
 // lexContinues reports whether a declaration continues past the line break
 // at i: its line ends with an operator or opening bracket, or the next
@@ -803,6 +846,11 @@ var lexCallPatterns = map[string]*regexp.Regexp{
 // calls on expressions (a.b.c(), f().g()) and constructor calls are not
 // observed. Calls on this/self are, without a target: a subclass decides it.
 func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
+	if s.callMask != "" {
+		copy := *s
+		copy.mask = s.callMask
+		s = &copy
+	}
 	var callables []*lexDecl
 	for _, d := range decls {
 		if d.callable && d.bodyStart >= 0 {
@@ -816,13 +864,20 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 	}
 	// Calls arrive in offset order, so the bodies enclosing the current call
 	// form a stack (innermost last).
-	chainAt := lexSweep(callables, func(d *lexDecl) int { return d.bodyStart })
+	chainAt := lexSweep(callables, func(d *lexDecl) int {
+		if len(d.initializers) > 0 {
+			return d.initializers[0][0]
+		}
+		return d.bodyStart
+	})
 	var calls []lexCall
 	for _, m := range lexCallPatterns[lang].FindAllStringSubmatchIndex(s.mask, -1) {
 		start := m[0]
 		if start > 0 {
 			before := s.mask[start-1]
-			if before == '.' || lexIdentByte(before, true) || before == ':' || before == '#' {
+			js := lang == "javascript" || lang == "typescript"
+			spread := js && start >= 3 && s.mask[start-3:start] == "..."
+			if (before == '.' && !spread) || lexIdentByte(before, true) || (before == ':' && !js) || before == '#' {
 				continue
 			}
 		}
@@ -842,6 +897,9 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 			continue
 		}
 		from := chain[len(chain)-1]
+		if start < from.bodyStart && !insideRanges(from.initializers, start) {
+			continue // type members and other non-executable parts of a signature
+		}
 		if from.skipped || (start < from.paramStart && name == from.name) {
 			continue
 		}
@@ -858,6 +916,17 @@ func lexCalls(lang string, s *lexSource, decls []*lexDecl) []lexCall {
 		// absolute crate:: paths are resolved: its scope is not the file's.
 		if (lang != "java" || qualifier != "") && lexBound(chain, local) {
 			hint = "lexlocal"
+			if qualifier == "" && (lang == "javascript" || lang == "typescript") {
+				for i := len(chain) - 1; i >= 0; i-- {
+					scope := chain[i]
+					if scope.locals[name] {
+						if line := scope.helpers[name]; line > 0 && start > scope.bodyStart {
+							hint = "lexnested\x1f" + strconv.Itoa(line)
+						}
+						break
+					}
+				}
+			}
 		}
 		if insideRanges(modules, start) && !strings.HasPrefix(qualifier, "crate") {
 			hint = "lexlocal"
@@ -962,15 +1031,28 @@ func lexAssignLocals(lang string, s *lexSource, callables []*lexDecl) {
 		}
 		return d.bodyStart
 	}
+	declarations := map[int]*lexDecl{}
 	for _, d := range callables {
 		d.locals = map[string]bool{}
+		d.helpers = nil
+		if d.nested && !d.skipped {
+			declarations[d.paramStart] = d
+		}
+		d.initializers = nil
 		header := s.mask[d.paramStart:max(d.paramStart, min(len(s.mask), d.paramStart+lexStatementLimit))]
 		if open := strings.IndexByte(header, '('); open >= 0 && (d.bodyStart < 0 || d.paramStart+open < d.bodyStart || lang == "python") {
 			if close := s.matching(d.paramStart+open, lexStatementLimit); close > 0 {
-				for _, param := range splitTopLevel(s.mask[d.paramStart+open+1 : close-1]) {
+				at := d.paramStart + open + 1
+				for _, param := range splitTopLevel(s.mask[at : close-1]) {
+					if (lang == "javascript" || lang == "typescript") && close <= d.bodyStart {
+						if eq := jsParameterDefault(param); eq >= 0 {
+							d.initializers = append(d.initializers, [2]int{at + eq, at + len(param)})
+						}
+					}
 					for _, word := range lexParamNames(lang, param) {
 						d.locals[word] = true
 					}
+					at += len(param) + 1
 				}
 			}
 		} else if arrow := strings.Index(header, "=>"); arrow >= 0 {
@@ -992,6 +1074,16 @@ func lexAssignLocals(lang string, s *lexSource, callables []*lexDecl) {
 			}
 			owner := chain[len(chain)-1]
 			for _, word := range lexIdentifier.FindAllString(binding, -1) {
+				// Only the declaration itself may bind this name. Any
+				// parameter, second declaration or other local wins a veto.
+				if helper := declarations[m[3]]; helper != nil && helper.name == word && !owner.locals[word] {
+					if owner.helpers == nil {
+						owner.helpers = map[string]int{}
+					}
+					owner.helpers[word] = helper.line
+				} else {
+					delete(owner.helpers, word)
+				}
 				owner.locals[word] = true
 			}
 		}
@@ -1034,14 +1126,63 @@ func lexBound(chain []*lexDecl, name string) bool {
 	return false
 }
 
+// jsParameterDefault locates an assignment outside destructuring and
+// type literals. An arrow inside a function type is not a default.
+func jsParameterDefault(param string) int {
+	depth := 0
+	for i := 0; i < len(param); i++ {
+		switch param[i] {
+		case '[', '{', '(':
+			depth++
+		case ']', '}', ')':
+			depth--
+		case '=':
+			if depth == 0 && i+1 < len(param) && param[i+1] != '>' {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 // lexBindingTargets keeps the binding side of `a = 1, { b, c: d } = o`.
 func lexBindingTargets(text string) string {
 	var targets []string
 	for _, part := range splitTopLevel(text) {
-		if i := strings.IndexByte(part, '='); i >= 0 {
-			part = part[:i]
+		// Stop at the initializer, loop iterable or type annotation. Keep
+		// nested destructuring intact, including defaults in the pattern.
+		pattern := jsBindingPattern(part)
+		targets = append(targets, pattern)
+		if end := len(pattern); end < len(part) && part[end] != '=' && part[end] != ':' {
+			break // the rest of a for-in/of line belongs to the iterable and body
 		}
-		targets = append(targets, part)
 	}
 	return strings.Join(targets, ",")
+}
+
+func jsBindingPattern(part string) string {
+	depth := 0
+	for i := 0; i < len(part); i++ {
+		switch part[i] {
+		case '[', '{', '(':
+			depth++
+		case ']', '}', ')':
+			if depth == 0 {
+				return part[:i]
+			}
+			depth--
+		case '=', ':':
+			if depth == 0 {
+				return part[:i]
+			}
+		case 'i', 'o':
+			// "of" and "in" are operators only after a complete pattern.
+			if depth == 0 && i > 0 && !lexIdentByte(part[i-1], true) && i+2 < len(part) &&
+				(part[i:i+2] == "of" || part[i:i+2] == "in") && !lexIdentByte(part[i+2], true) &&
+				strings.TrimSpace(part[:i]) != "" {
+				return part[:i]
+			}
+		}
+	}
+	return part
 }

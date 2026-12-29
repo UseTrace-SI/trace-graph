@@ -13,6 +13,14 @@ bundle's.
 
 ### Added
 
+- **JavaScript and TypeScript calls.** The default analyzer finds calls in
+  template expressions, parameter defaults, spreads and functions with
+  inline object return types. Loop iterables retain their original bindings.
+  Unique nested function declarations can resolve within their scope.
+  Namespace forwards and files containing a single export-star statement
+  preserve named exports. The analyzer version change rebuilds existing
+  indexes on the next analysis.
+
 - **JavaScript and TypeScript exports.** The default analyzer follows
   explicit local aliases, named defaults and imported names exported again
   through a local list. Type-only imports can still explain a type

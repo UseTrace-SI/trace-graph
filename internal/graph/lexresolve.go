@@ -113,7 +113,14 @@ func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []s
 	honoDrivers := map[string]string{}
 	for _, rel := range pending {
 		fields := strings.Split(rel.hint, "\x1f")
-		if !importHint(fields) || fields[4] == "" {
+		if !importHint(fields) {
+			continue
+		}
+		if fields[5] == "reexport-star" {
+			r.addExport(rel.file, "*", lexReexport{specifier: fields[2]})
+			continue
+		}
+		if fields[4] == "" {
 			continue
 		}
 		switch fields[5] {
@@ -179,6 +186,10 @@ func resolveLexicalFiles(ctx context.Context, tx *sql.Tx, repo string, paths []s
 			continue
 		case fields[0] == "lexcall" && len(fields) == 3:
 			target = r.resolveName(lang, rel.file, fields[1], rel.to, fields[2], false)
+		case fields[0] == "lexnested" && len(fields) == 2:
+			if line, err := strconv.Atoi(fields[1]); err == nil && line > 0 {
+				target = r.symbolAt(rel.file, rel.to, line)
+			}
 		case fields[0] == "lexroute" && (len(fields) == 4 || len(fields) == 7):
 			if line, err := strconv.Atoi(fields[3]); err == nil && line > 0 {
 				target = r.symbolAt(rel.file, fields[2], line)
@@ -417,10 +428,14 @@ func (r *lexResolver) importTarget(lang, from, specifier, imported, kind string)
 	return "", module
 }
 
-// esExport follows explicit named forwards to a declaration. The hop limit
-// bounds work even for cycles. A default is a distinct public name. A
-// local alias must still have exactly one eligible declaration.
 func (r *lexResolver) esExport(module, name string) string {
+	return r.esTarget(module, name).symbol
+}
+
+// esTarget follows a public name to a declaration or an exported module
+// namespace. All forwards share the same hop limit, including cycles.
+// The default export never passes through an unqualified star.
+func (r *lexResolver) esTarget(module, name string) lexBinding {
 	const maxForwardHops = 16
 	for hops := 0; hops <= maxForwardHops && module != "" && name != ""; hops++ {
 		var direct string
@@ -429,30 +444,37 @@ func (r *lexResolver) esExport(module, name string) string {
 				continue
 			}
 			if direct != "" {
-				return ""
+				return lexBinding{}
 			}
 			direct = sym.id
 		}
 		links := r.reexports[module][name]
 		if len(links) == 0 {
-			if !r.bound[module][name] {
-				return direct
+			if r.bound[module][name] {
+				return lexBinding{}
 			}
-			return ""
+			if stars := r.reexports[module]["*"]; direct == "" && name != "default" && len(stars) == 1 {
+				module = r.jsModule(module, stars[0].specifier)
+				continue
+			}
+			return lexBinding{symbol: direct}
 		}
 		if direct != "" || len(links) != 1 || links[0].typeOnly {
-			return ""
+			return lexBinding{}
 		}
 		if links[0].local {
 			local := links[0].name
 			if r.bound[module][local] {
-				return ""
+				return lexBinding{}
 			}
-			return r.unique(module, local, moduleLevel)
+			return lexBinding{symbol: r.unique(module, local, moduleLevel)}
 		}
 		module, name = r.jsModule(module, links[0].specifier), links[0].name
+		if name == "" && module != "" && hops < maxForwardHops {
+			return lexBinding{module: module, exportedOnly: true}
+		}
 	}
-	return ""
+	return lexBinding{}
 }
 
 // importBinding is what an import's local name refers to for calls.
@@ -466,6 +488,10 @@ func (r *lexResolver) importBinding(lang, from, specifier, imported, kind, symbo
 			binding.module, binding.member = origin.file, origin.name
 		}
 		return binding
+	case (lang == "javascript" || lang == "typescript") && (kind == "named" || kind == "default"):
+		// Only an explicit namespace forward permits a member lookup.
+		// A missing named export must never expose the whole module.
+		return r.esTarget(module, imported)
 	case kind == "named":
 		// A named import that resolved to a module names that module.
 		if module != "" && module != r.resolveModule(lang, from, specifier, kind) {

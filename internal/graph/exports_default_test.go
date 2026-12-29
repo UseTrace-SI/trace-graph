@@ -118,3 +118,61 @@ func TestDefaultExpressionIsNotADeclaration(t *testing.T) {
 		})
 	}
 }
+
+func TestJSStarAndNamespaceExports(t *testing.T) {
+	db, root := goTypeFixture(t, map[string]string{
+		"leaf.ts":   "export function load() {}\nfunction secret() {}\nexport default function boot() {}\n",
+		"barrel.ts": "// public API\nexport /* note */ * from './leaf';\n",
+		"chain.ts":  "export*from'./barrel';\n",
+		"render.ts": "export * as api from './chain'\nexport type * as Types from './leaf'\n",
+		"relay.ts":  "export { api as service } from './render'\n",
+		"mixed.ts":  "export * from './leaf';\nexport const other = 0\n",
+		"two.ts":    "export * from './leaf'\nexport * from './missing'\n",
+		"types.ts":  "export type * from './leaf'\n",
+		"cycle.ts":  "export * from './cycle2'\n",
+		"cycle2.ts": "export * from './cycle'\n",
+		"use.ts": `import boot, { load, secret } from './chain'
+import { service } from './relay'
+import { Types } from './render'
+import { load as mixed } from './mixed'
+import { load as two } from './two'
+import { load as typed } from './types'
+import { load as cycle } from './cycle'
+function call() {
+  load()
+  boot()
+  secret()
+  service.load()
+  service.secret()
+  service()
+  Types.load()
+  mixed()
+  two()
+  typed()
+  cycle()
+}
+function local(service) { service.load() }
+`,
+	})
+	ok, none := lexEdge("leaf.ts:load:1"), lexEdge("")
+	want := map[string]goEdge{
+		"call->load@9": ok, "call->boot@10": none, "call->secret@11": none,
+		"call->load@12": ok, "call->secret@13": none, "call->service@14": none,
+		"call->load@15": none, "call->mixed@16": none, "call->two@17": none,
+		"call->typed@18": none, "call->cycle@19": none, "local->load@21": none,
+	}
+	expectEdges(t, goEdges(t, db, root, "call"), want)
+	// Cached callers lose the link when the wrapper becomes ambiguous.
+	revisionTestWrite(t, root, "barrel.ts", "export * from './leaf';\nexport * from './missing';\n")
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	want["call->load@9"], want["call->load@12"] = none, none
+	expectEdges(t, goEdges(t, db, root, "call"), want)
+	revisionTestWrite(t, root, "barrel.ts", "export { load } from './leaf'\n")
+	if _, err := AnalyzeRepo(root, db); err != nil {
+		t.Fatal(err)
+	}
+	want["call->load@9"], want["call->load@12"] = ok, ok
+	expectEdges(t, goEdges(t, db, root, "call"), want)
+}

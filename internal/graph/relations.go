@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
-	"io"
-	"os"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -77,24 +75,6 @@ func resolveCalls(ctx context.Context, tx *sql.Tx, repo string) error {
 	return err
 }
 
-func moduleName(repo string) string {
-	anchor, err := os.OpenRoot(repo)
-	if err != nil {
-		return ""
-	}
-	defer anchor.Close()
-	f, err := openRegularSource(anchor, "go.mod")
-	if err != nil || f == nil {
-		return ""
-	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
-	if err != nil {
-		return ""
-	}
-	return moduleFromText(data)
-}
-
 func stripLineComment(line string) string {
 	inQuote := false
 	for i := 0; i < len(line); i++ {
@@ -162,10 +142,6 @@ func wordSetShared(words string) map[string]bool {
 	return set
 }
 
-// Mask quoted literals and comments while preserving byte offsets and lines.
-// Inventory matches can then never be declarations pasted into documentation.
-func maskInventory(lang, src string) string { return maskSource(lang, src, false) }
-
 // maskSource masks comments and, unless keepStrings, string literals. Kept
 // literals are still skipped, so comment markers inside them stay code.
 func maskSource(lang, src string, keepStrings bool) string {
@@ -184,6 +160,13 @@ var regexKeywords = wordSetShared("return typeof instanceof in of new delete voi
 // expression literals are masked like strings: a quote inside /'/ used to
 // open a "string" that inverted the masking of the rest of the file.
 func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int) {
+	return scanSpans(lang, src, keepStrings, record, false)
+}
+
+// When expressions is set, expose executable template substitutions to the
+// call pass. Record only outer literals, so declarations, imports and route
+// strings can continue to treat the entire template as a single operand.
+func scanSpans(lang, src string, keepStrings, record, expressions bool) (string, map[int]int) {
 	b := []byte(src)
 	out := append([]byte(nil), b...)
 	var spans map[int]int
@@ -201,6 +184,10 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 	}
 	hashComments, slashComments := !slashCommentOnly[lang], !hashCommentOnly[lang]
 	regexes := lang == "javascript" || lang == "typescript"
+	expressions = expressions && regexes
+	type substitution struct{ start, depth int }
+	var templates []substitution
+	unfinished := -1
 	var prev byte        // last significant code character; 'a' after a literal
 	var wordBuf [12]byte // bounded identifier buffer (longest regexKeyword is 10 bytes)
 	wordLen := 0
@@ -257,19 +244,50 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 				continue
 			}
 		}
-		if b[i] == '\'' || b[i] == '"' || b[i] == '`' {
+		// Resume the surrounding template after a substitution. Braces
+		// inside comments, regular expressions and strings never reach here.
+		resume := false
+		if n := len(templates); n > 0 {
+			switch b[i] {
+			case '{':
+				templates[n-1].depth++
+			case '}':
+				if templates[n-1].depth == 0 {
+					resume = true
+				} else {
+					templates[n-1].depth--
+				}
+			}
+		}
+		if resume || b[i] == '\'' || b[i] == '"' || b[i] == '`' {
 			start := i
 			quote := b[i]
 			goRaw := lang == "go" && quote == '`'
 			width := 1
-			if !goRaw && i+2 < len(b) && b[i+1] == quote && b[i+2] == quote {
+			if resume {
+				start, quote = templates[len(templates)-1].start, '`'
+				templates = templates[:len(templates)-1]
+			} else if !expressions && !goRaw && i+2 < len(b) && b[i+1] == quote && b[i+2] == quote {
 				width = 3
+			}
+			if expressions && quote == '`' && len(templates) == 0 {
+				unfinished = start
 			}
 			for j := 0; j < width; j++ {
 				literal(i)
 				i++
 			}
+			if resume {
+				out[i-1] = ')'
+			}
+			prev, wordLen, inWord = 'a', 0, false
 			for i < len(b) {
+				if expressions && quote == '`' && b[i] == '$' && i+1 < len(b) && b[i+1] == '{' {
+					templates = append(templates, substitution{start: start})
+					out[i], out[i+1], prev = ' ', '(', '('
+					i += 2
+					break
+				}
 				if !goRaw && b[i] == '\\' {
 					literal(i)
 					i++
@@ -284,15 +302,17 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 						literal(i)
 						i++
 					}
-					if record {
-						spans[start] = i
+					if len(templates) == 0 {
+						unfinished = -1
+						if record {
+							spans[start] = i
+						}
 					}
 					break
 				}
 				literal(i)
 				i++
 			}
-			prev, wordLen, inWord = 'a', 0, false
 			continue
 		}
 		if regexes {
@@ -319,6 +339,11 @@ func maskSpans(lang, src string, keepStrings, record bool) (string, map[int]int)
 			}
 		}
 		i++
+	}
+	if unfinished >= 0 {
+		for j := unfinished; j < len(b); j++ {
+			literal(j)
+		}
 	}
 	return string(out), spans
 }

@@ -9,7 +9,7 @@ analyzer and limitations of the binary at hand.
 
 File extensions are matched case-insensitively.
 
-| Language (extensions) | Default build (`inventory-v22`) | Tree-sitter build (`treesitter-v11`) |
+| Language (extensions) | Default build (`inventory-v23`) | Tree-sitter build (`treesitter-v11`) |
 | --- | --- | --- |
 | Go (`.go`) | `go/parser` declarations (func, method, type, var/const) with extents; calls resolved package-wide by `go/types` (`typed`) or syntax evidence; `implements` and interface `dispatch` edges; net/http, gorilla, chi, gin and echo routes | grammar declarations; calls observed, targets unresolved; no type pass |
 | TypeScript / JavaScript (`.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs`) | declaration-aware lexical analysis: declarations with extents and containers, calls resolved through same-file declarations and explicit imports, imports resolved to repository files, `extends`/`implements`, Express/Hono routes | grammar declarations; calls observed, unresolved; imports and routes from the shared lexical extractor, resolved to module files |
@@ -181,19 +181,33 @@ JavaScript and TypeScript imports resolve under the exported name. For
 example, `export { run as launch }` exposes `launch`, while `run` stays
 local unless separately exported. The default analyzer also recognizes a
 named default function or class and a simple `export default run;` ending
-with a semicolon or the end of the file. It follows up to 16 explicit
+with a semicolon or the end of the file. It follows up to 16
 forwards, including `export { default as start } from './worker'` and a
-name imported and then exported through a local list.
+name imported and then exported through a local list. A namespace forward
+such as `export * as jobs from './worker'` lets an importer call
+`jobs.run()` if `run` is public. A file containing only
+`export * from './worker'`, comments and whitespace passes through named
+exports. A default export never passes through that star.
 
 Missing or excluded modules, cycles, conflicting names and type-only
 bindings leave a runtime call unresolved. Type-only imports still provide
-evidence for type relationships. Wildcard and namespace re-exports remain
-module-level dependencies. A computed default expression is unresolved.
+evidence for type relationships. Multiple stars or a star mixed with other
+statements remain module-level dependencies. A computed default expression
+is unresolved.
 CommonJS `exports.f = f` and shorthand `module.exports = { f }` still
 provide named declarations.
 
-**What never resolves:** names bound as parameters or locals of the caller or
-of any enclosing function, names a file both imports and declares, reassigned
+Call sites include template substitutions, spread arguments and parameter
+defaults. Plain template text, comments and string contents are masked.
+The default analyzer distinguishes inline TypeScript object return types
+from function bodies and loop bindings from the functions they call.
+It can link a nested JavaScript or TypeScript function declared directly
+in an enclosing function body at a clear statement boundary. The name
+must be unique, visible in that body and free of assignments or shadowing.
+Block-local functions and function expressions remain unresolved.
+
+**What never resolves:** names bound as parameters or other locals of the caller
+or an enclosing function, names a file both imports and declares, reassigned
 module-level bindings, calls on `this`/`self` or on expressions, and names
 inside Rust inline `mod` blocks (except `crate::` paths). A call directly on
 `this`, `self`, `cls` or `super` is stored without a target, so that

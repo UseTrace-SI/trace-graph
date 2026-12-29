@@ -24,7 +24,7 @@ func Capabilities() Analysis {
 		"Go files are matched for the host platform without cgo; other build variants, duplicate declarations and checkouts over 32 MiB of Go keep syntax evidence.",
 		"Interface, function-value and object-method calls stay unresolved (possible Go implementations are separate dispatch edges). Go calls inside closures belong to the enclosing function, and calls in package-level variable initializers to the variable.",
 		"Lexical calls resolve only through same-file declarations, explicit repository imports and static members; parameters, locals and reassigned bindings never resolve. TypeScript and JavaScript imports support explicit local tsconfig path mappings.",
-		"JavaScript and TypeScript follow explicit re-exports up to 16 hops, including local aliases and named defaults. Type-only imports never supply call targets. Computed defaults, wildcard and namespace re-exports and dependency packages stay unresolved.",
+		"JavaScript and TypeScript follow explicit re-exports, namespace forwards and single-statement export-star wrappers up to 16 hops. Only unique nested function declarations directly in a function body are eligible as local targets. Type-only bindings, competing wildcard exports, computed defaults and dependency packages stay unresolved.",
 		"Routes are literal paths in Express/Hono, net/http/chi/gin/echo and FastAPI/Flask registrations; inline handlers resolve only when they delegate to a single call.",
 		"Persistent indexing follows the current checkout; explicit commit comparisons are ephemeral.",
 	}}
